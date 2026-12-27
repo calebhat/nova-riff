@@ -1,0 +1,268 @@
+/// Comprehensive unit tests, `@budget(max_heap_allocs: 0)` proofs, contract checks,
+/// and C-ABI / CLI effect-substitution tests for `nova_riff_brain`.
+namespace nova_riff_brain
+
+test "1. guitar EADGBE standard tuning compiles F5-G-Am-C with Frozen Contract 3 schema and fingers" {
+    let req: [u8] = b"{\"title\":\"Chorus Wall\",\"instrument\":\"guitar\",\"tuning\":[40,45,50,55,59,64],\"bpm\":134.0,\"key\":\"F\",\"difficulty\":5,\"start_beat\":32.0,\"chords\":[\"F5\",\"G\",\"Am\",\"C\"]}"
+    let out: [u8; 8192] = [0u8; 8192]
+    let n = cabi_compile_chart(req, mut out)
+    assert n > 200u64
+    let doc = out[0u64..n]
+    assert contains_ci(doc, b"\"schema\":\"nova.riff.chart.v1\"")
+    assert contains_ci(doc, b"\"instrument\":\"guitar\"")
+    assert contains_ci(doc, b"\"strings\":6")
+    assert contains_ci(doc, b"\"tuning\":[40,45,50,55,59,64]")
+    assert contains_ci(doc, b"\"chord_name\":\"f5\"")
+    assert contains_ci(doc, b"\"frets\":[1,3,3,-1,-1,-1]")
+    assert contains_ci(doc, b"\"fingers\":[1,3,4,0,0,0]")
+    assert contains_ci(doc, b"\"pitches\":[41,48,53]")
+    assert contains_ci(doc, b"\"hand_boxes\":[")
+}
+
+test "2. guitar Drop-D DADGBE [38,45,50,55,59,64] solves 1-finger power chords D5-F5-G5" {
+    let req: [u8] = b"{\"instrument\":\"guitar\",\"tuning\":[38,45,50,55,59,64],\"bpm\":140,\"key\":\"Dm\",\"difficulty\":5,\"chords\":[\"D5\",\"F5\",\"G5\"]}"
+    let out: [u8; 8192] = [0u8; 8192]
+    let n = cabi_compile_chart(req, mut out)
+    assert n > 150u64
+    let doc = out[0u64..n]
+    assert contains_ci(doc, b"\"tuning\":[38,45,50,55,59,64]")
+    // D5 = open [0,0,0,-1,-1,-1], F5 = 1-finger barre [3,3,3,-1,-1,-1], G5 = [5,5,5,-1,-1,-1]
+    assert contains_ci(doc, b"\"frets\":[0,0,0,-1,-1,-1]")
+    assert contains_ci(doc, b"\"frets\":[3,3,3,-1,-1,-1]")
+    assert contains_ci(doc, b"\"fingers\":[1,1,1,0,0,0]")
+    assert contains_ci(doc, b"\"frets\":[5,5,5,-1,-1,-1]")
+}
+
+test "3. bass EADG standard [40,45,50,55] minimizes hand shift and folds concert MIDI octaves" {
+    let req: [u8] = b"{\"instrument\":\"bass\",\"tuning\":[40,45,50,55],\"bpm\":124,\"key\":\"Dm\",\"difficulty\":5,\"notes\":[{\"pitch\":28,\"beat\":0.0,\"dur\":1.0},{\"pitch\":31,\"beat\":1.0,\"dur\":1.0},{\"pitch\":33,\"beat\":2.0,\"dur\":1.0},{\"pitch\":38,\"beat\":3.0,\"dur\":1.0}]}"
+    let out: [u8; 8192] = [0u8; 8192]
+    let n = cabi_compile_chart(req, mut out)
+    assert n > 150u64
+    let doc = out[0u64..n]
+    assert contains_ci(doc, b"\"instrument\":\"bass\"")
+    assert contains_ci(doc, b"\"strings\":4")
+    assert contains_ci(doc, b"\"tuning\":[40,45,50,55]")
+    // E1 (28) folds to 40 -> open E string [0,-1,-1,-1]
+    assert contains_ci(doc, b"\"frets\":[0,-1,-1,-1]")
+    assert contains_ci(doc, b"\"pitches\":[40]")
+}
+
+test "4. bass Drop-D DADG [38,45,50,55] uses open low D string cleanly" {
+    let req: [u8] = b"{\"instrument\":\"bass\",\"tuning\":[38,45,50,55],\"bpm\":128,\"key\":\"Dm\",\"difficulty\":5,\"notes\":[{\"pitch\":26,\"beat\":0.0,\"dur\":1.0},{\"pitch\":41,\"beat\":1.0,\"dur\":1.0},{\"pitch\":43,\"beat\":2.0,\"dur\":1.0},{\"pitch\":45,\"beat\":3.0,\"dur\":1.0}]}"
+    let out: [u8; 8192] = [0u8; 8192]
+    let n = cabi_compile_chart(req, mut out)
+    assert n > 150u64
+    let doc = out[0u64..n]
+    assert contains_ci(doc, b"\"tuning\":[38,45,50,55]")
+    // Drop-D1 (26) folds to 38 -> string 0 fret 0
+    assert contains_ci(doc, b"\"frets\":[0,-1,-1,-1]")
+    assert contains_ci(doc, b"\"pitches\":[38]")
+    // F (41) on Drop-D low string = fret 3 [3,-1,-1,-1]
+    assert contains_ci(doc, b"\"frets\":[3,-1,-1,-1]")
+}
+
+test "5. polyphonic simultaneous MIDI notes infer chord symbol and ergonomic voicing" {
+    let req: [u8] = b"{\"instrument\":\"guitar\",\"bpm\":120,\"key\":\"F\",\"difficulty\":5,\"notes\":[{\"pitch\":41,\"beat\":0.0,\"dur\":2.0},{\"pitch\":48,\"beat\":0.0,\"dur\":2.0},{\"pitch\":53,\"beat\":0.0,\"dur\":2.0}]}"
+    let out: [u8; 4096] = [0u8; 4096]
+    let n = cabi_compile_chart(req, mut out)
+    assert n > 120u64
+    let doc = out[0u64..n]
+    assert contains_ci(doc, b"\"is_chord\":true")
+    assert contains_ci(doc, b"\"chord_name\":\"f5\"")
+    assert contains_ci(doc, b"\"frets\":[1,3,3,-1,-1,-1]")
+}
+
+test "6. Dynamic Difficulty 1..5 scales note count and chord density monotonically" {
+    let evs: [SourceEvent; 256] = [default_SourceEvent(); 256]
+    // 1 bar of 16th-note events with full 6-note chord targets at every step
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let e = default_SourceEvent()
+        e.beat = i.to_f64() * 0.25
+        e.dur = 0.25
+        e.has_chord_target = true
+        e.chord_root_pc = 5u8
+        e.chord_quality = .Major
+        evs[i] = e
+        i += 1u64
+    }
+
+    let sc1: [SourceEvent; 256] = [default_SourceEvent(); 256]
+    let sc2: [SourceEvent; 256] = [default_SourceEvent(); 256]
+    let sc3: [SourceEvent; 256] = [default_SourceEvent(); 256]
+    let sc4: [SourceEvent; 256] = [default_SourceEvent(); 256]
+    let sc5: [SourceEvent; 256] = [default_SourceEvent(); 256]
+
+    let n1 = scale_events_for_difficulty(evs, 16u64, mut sc1, 1i32, .Guitar, 0.0, 4i32)
+    let n2 = scale_events_for_difficulty(evs, 16u64, mut sc2, 2i32, .Guitar, 0.0, 4i32)
+    let n3 = scale_events_for_difficulty(evs, 16u64, mut sc3, 3i32, .Guitar, 0.0, 4i32)
+    let n4 = scale_events_for_difficulty(evs, 16u64, mut sc4, 4i32, .Guitar, 0.0, 4i32)
+    let n5 = scale_events_for_difficulty(evs, 16u64, mut sc5, 5i32, .Guitar, 0.0, 4i32)
+
+    // L1=1 (downbeat), L2=4 (quarters), L3=8 (8ths), L4=16 (16ths), L5=16 (full)
+    assert n1 == 1u64
+    assert n2 == 4u64
+    assert n3 == 8u64
+    assert n4 == 16u64
+    assert n5 == 16u64
+    assert n1 < n2 && n2 < n3 && n3 < n4 && n4 <= n5
+
+    // Chord note cap strictly increases: L1=1, L2=1, L3=2, L4=3, L5=6
+    assert max_chord_notes_for_difficulty(1i32, .Guitar) == 1u8
+    assert max_chord_notes_for_difficulty(2i32, .Guitar) == 1u8
+    assert max_chord_notes_for_difficulty(3i32, .Guitar) == 2u8
+    assert max_chord_notes_for_difficulty(4i32, .Guitar) == 3u8
+    assert max_chord_notes_for_difficulty(5i32, .Guitar) == 6u8
+}
+
+test "7. technique inference detects hammer_on, slide, palm_mute, and preserves explicit bend" {
+    let req: [u8] = b"{\"instrument\":\"guitar\",\"difficulty\":5,\"notes\":[{\"pitch\":40,\"beat\":0.0,\"dur\":0.5,\"vel\":95},{\"pitch\":40,\"beat\":0.5,\"dur\":0.5,\"vel\":95},{\"pitch\":52,\"beat\":2.0,\"dur\":0.5},{\"pitch\":54,\"beat\":2.5,\"dur\":0.5},{\"pitch\":57,\"beat\":3.0,\"dur\":1.0,\"bend_cents\":200}]}"
+    let out: [u8; 8192] = [0u8; 8192]
+    let n = cabi_compile_chart(req, mut out)
+    assert n > 200u64
+    let doc = out[0u64..n]
+    assert contains_ci(doc, b"\"tech\":\"palm_mute\"")
+    assert contains_ci(doc, b"\"tech\":\"hammer_on\"")
+    assert contains_ci(doc, b"\"tech\":\"bend\"")
+    assert contains_ci(doc, b"\"bend_cents\":200")
+}
+
+test "8. Riff Repeater steps +5pct ONLY after 2 consecutive qualifying passes (acc>=95, pocket>=85)" {
+    // 1st qualifying pass from streak 0 -> stays at 80%, streak becomes 1
+    let r1 = compute_riff_repeater_next_speed(80i32, 0i32, 9600i32, 8800i32)
+    assert r1.0 == 80i32 && r1.1 == 1i32 && r1.2
+
+    // 2nd consecutive qualifying pass -> advances +5% to 85%
+    let r2 = compute_riff_repeater_next_speed(80i32, 1i32, 9550i32, 8600i32)
+    assert r2.0 == 85i32 && r2.1 == 2i32 && r2.2
+
+    // Clamps at 100% ceiling
+    let r_ceil = compute_riff_repeater_next_speed(98i32, 1i32, 9900i32, 9500i32)
+    assert r_ceil.0 == 100i32
+
+    // High accuracy (97%) but sloppy pocket (80% < 85%) resets streak without +5%
+    let r_sloppy = compute_riff_repeater_next_speed(80i32, 1i32, 9700i32, 8000i32)
+    assert r_sloppy.0 == 80i32 && r_sloppy.1 == 0i32 && !r_sloppy.2
+}
+
+test "9. Riff Repeater steps -5pct when accuracy < 65pct and clamps to 25pct floor" {
+    let r_drop = compute_riff_repeater_next_speed(75i32, 1i32, 6000i32, 9000i32)
+    assert r_drop.0 == 70i32 && r_drop.1 == 0i32 && !r_drop.2
+
+    let r_floor = compute_riff_repeater_next_speed(27i32, 0i32, 4000i32, 5000i32)
+    assert r_floor.0 == 25i32
+}
+
+test "10. score_pass grades bars, pocket_state early/in_pocket/late, and emits bar_mastery" {
+    let req: [u8] = b"{\"key\":\"F\",\"beats_per_bar\":4,\"start_beat\":32.0,\"speed_pct\":85,\"consecutive_qualifying_passes\":1,\"hits\":[{\"beat\":32.0,\"expected_midi\":41,\"detected_midi\":41,\"cents_err\":4,\"onset_err_ms\":-5},{\"beat\":34.0,\"expected_midi\":48,\"detected_midi\":48,\"cents_err\":-3,\"onset_err_ms\":-4},{\"beat\":36.0,\"expected_midi\":53,\"detected_midi\":53,\"cents_err\":5,\"onset_err_ms\":2}]}"
+    let out: [u8; 4096] = [0u8; 4096]
+    let n = cabi_score_pass(req, mut out)
+    assert n > 120u64
+    let doc = out[0u64..n]
+    assert contains_ci(doc, b"\"ok\":true")
+    assert contains_ci(doc, b"\"next_speed_pct\":90")
+    assert contains_ci(doc, b"\"pocket_state\":\"in_pocket\"")
+    assert contains_ci(doc, b"\"all_bars_locked\":true")
+    assert contains_ci(doc, b"\"9\":{\"score_pct\":")
+    assert contains_ci(doc, b"\"10\":{\"score_pct\":")
+}
+
+test "11. select_comp prefers unclipped passes and picks exact [0, 1, 0, 2] winners across 4 bars" {
+    // 3 passes x 4 bars: Pass 0 nails B1 & B3, Pass 1 nails B2, Pass 2 nails B4 (even when Pass 0 clips B4 with high pitch!)
+    let req: [u8] = b"{\"passes\":[{\"bars\":[{\"pitch_chord\":98,\"pocket\":95,\"snr\":92,\"boundary_continuity\":96,\"clipped\":false},{\"pitch_chord\":42,\"pocket\":55,\"snr\":85,\"boundary_continuity\":80,\"clipped\":false},{\"pitch_chord\":97,\"pocket\":94,\"snr\":90,\"boundary_continuity\":95,\"clipped\":false},{\"pitch_chord\":99,\"pocket\":98,\"snr\":95,\"boundary_continuity\":95,\"clipped\":true}]},{\"bars\":[{\"pitch_chord\":85,\"pocket\":82,\"snr\":88,\"boundary_continuity\":85,\"clipped\":false},{\"pitch_chord\":97,\"pocket\":96,\"snr\":91,\"boundary_continuity\":94,\"clipped\":false},{\"pitch_chord\":80,\"pocket\":78,\"snr\":86,\"boundary_continuity\":84,\"clipped\":false},{\"pitch_chord\":76,\"pocket\":75,\"snr\":85,\"boundary_continuity\":82,\"clipped\":false}]},{\"bars\":[{\"pitch_chord\":79,\"pocket\":80,\"snr\":85,\"boundary_continuity\":84,\"clipped\":false},{\"pitch_chord\":81,\"pocket\":79,\"snr\":84,\"boundary_continuity\":82,\"clipped\":false},{\"pitch_chord\":83,\"pocket\":82,\"snr\":86,\"boundary_continuity\":85,\"clipped\":false},{\"pitch_chord\":96,\"pocket\":95,\"snr\":93,\"boundary_continuity\":92,\"clipped\":false}]}]}"
+    let out: [u8; 2048] = [0u8; 2048]
+    let n = cabi_select_comp(req, mut out)
+    assert n > 80u64
+    let doc = out[0u64..n]
+    assert contains_ci(doc, b"\"winners\":[0,1,0,2]")
+    assert contains_ci(doc, b"\"all_bars_locked\":true")
+}
+
+test "12. grade_hit_raw packs low 2 bits grade and bits 2..3 timing accurately" {
+    // PERFECT + IN_POCKET -> timing=0, grade=3 -> 3
+    let p_in = cabi_grade_hit_raw(41i32, 41i32, 5i32, -6i32, 0i32, 0i32)
+    assert (p_in & 3i32) == 3i32
+    assert ((p_in >> 2i32) & 3i32) == 0i32
+
+    // GREAT + EARLY (-25 ms) -> timing=1, grade=2 -> (1<<2)|2 = 6
+    let g_early = cabi_grade_hit_raw(41i32, 41i32, 24i32, -25i32, 0i32, 0i32)
+    assert (g_early & 3i32) == 2i32
+    assert ((g_early >> 2i32) & 3i32) == 1i32
+
+    // OK + LATE (+50 ms) -> timing=2, grade=1 -> (2<<2)|1 = 9
+    let ok_late = cabi_grade_hit_raw(41i32, 41i32, 45i32, 50i32, 0i32, 0i32)
+    assert (ok_late & 3i32) == 1i32
+    assert ((ok_late >> 2i32) & 3i32) == 2i32
+
+    // Wrong note (E2 vs F2) -> MISS (grade=0)
+    let miss_note = cabi_grade_hit_raw(41i32, 40i32, 0i32, 0i32, 0i32, 0i32)
+    assert (miss_note & 3i32) == 0i32
+
+    // Polyphonic chord PERFECT (score 920/1000, +8 ms)
+    let ch_perf = cabi_grade_hit_raw(41i32, 41i32, 0i32, 8i32, 1i32, 920i32)
+    assert (ch_perf & 3i32) == 3i32
+    assert ((ch_perf >> 2i32) & 3i32) == 0i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_riff_brain_proof() -> u64 {
+    run_bench_checksum(4u64)
+}
+
+test "13. Viterbi DP, difficulty scaler, grader, and comp selector perform zero heap allocations" {
+    assert zero_alloc_riff_brain_proof() != 0u64
+}
+
+test "14. C-ABI exports return 0 sentinel on buffer overflow or malformed JSON" {
+    let tiny: [u8; 16] = [0u8; 16]
+    let valid_req: [u8] = b"{\"instrument\":\"guitar\",\"chords\":[\"F5\"]}"
+    // 16-byte output buffer is too small for chart JSON -> MUST return 0 on overflow
+    assert cabi_compile_chart(valid_req, mut tiny) == 0u64
+
+    let big: [u8; 4096] = [0u8; 4096]
+    assert cabi_compile_chart(b"not-json", mut big) == 0u64
+    assert cabi_score_pass(b"{}", mut big) == 0u64
+    assert cabi_select_comp(b"{\"passes\":[]}", mut big) == 0u64
+}
+
+test "15. chart re-compilation preserves bar_mastery and sections across difficulty switch" {
+    let out5: [u8; 8192] = [0u8; 8192]
+    let req5: [u8] = b"{\"title\":\"Persist Test\",\"instrument\":\"guitar\",\"key\":\"F\",\"difficulty\":5,\"sections\":[{\"name\":\"Verse 1\",\"start_beat\":0.0,\"end_beat\":16.0}],\"bar_mastery\":{\"1\":{\"score_pct\":98.2,\"locked\":true}},\"chords\":[\"F5\",\"G\",\"Am\",\"C\"]}"
+    let n5 = cabi_compile_chart(req5, mut out5)
+    assert n5 > 200u64
+
+    // Also verify direct difficulty=1 compile preserves mastery & sections while reducing chords to single roots
+    let req1: [u8] = b"{\"title\":\"Persist Test\",\"instrument\":\"guitar\",\"key\":\"F\",\"difficulty\":1,\"sections\":[{\"name\":\"Verse 1\",\"start_beat\":0.0,\"end_beat\":16.0}],\"bar_mastery\":{\"1\":{\"score_pct\":98.2,\"locked\":true}},\"chords\":[\"F5\",\"G\",\"Am\",\"C\"]}"
+    let out1: [u8; 8192] = [0u8; 8192]
+    let n1 = cabi_compile_chart(req1, mut out1)
+    assert n1 > 200u64
+    let doc1 = out1[0u64..n1]
+    assert contains_ci(doc1, b"\"score_pct\":98.2")
+    assert contains_ci(doc1, b"\"name\":\"verse 1\"")
+    assert contains_ci(doc1, b"\"is_chord\":false")
+}
+
+test "16. CLI subcommands run cleanly under Null/Empty/Fixed effect layers" {
+    provide { RiffReader.Empty, RiffSink.Null, RiffClock.Fixed } {
+        let a_help: Vec<str> = ["--help"]
+        let rc_h = try { run_cli(a_help)? } catch {
+            std.sys.IoError { .. } => 9u8,
+            RiffArgError { .. } => 8u8,
+        }
+        assert rc_h == 0u8
+
+        let a_comp: Vec<str> = ["compile-chart", "{\"instrument\":\"guitar\",\"chords\":[\"F5\",\"G5\"]}"]
+        let rc_c = try { run_cli(a_comp)? } catch {
+            std.sys.IoError { .. } => 9u8,
+            RiffArgError { .. } => 8u8,
+        }
+        assert rc_c == 0u8
+
+        let a_bench: Vec<str> = ["bench", "--iters", "10"]
+        let rc_b = try { run_cli(a_bench)? } catch {
+            std.sys.IoError { .. } => 9u8,
+            RiffArgError { .. } => 8u8,
+        }
+        assert rc_b == 0u8
+    }
+}

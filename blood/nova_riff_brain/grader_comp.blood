@@ -1,0 +1,1095 @@
+/// Zero-Allocation Real-Time Hit Classifier, Bar-by-Bar Loop Pass Scorer,
+/// Riff Repeater Speed Progression, and Contract-Verified Multi-Pass Comp Selector.
+namespace nova_riff_brain
+
+/// Grade codes packed in low 2 bits (`result & 3`):
+///   3 = PERFECT, 2 = GREAT, 1 = OK, 0 = MISS
+/// Timing codes packed in bits 2..3 (`(result >> 2) & 3`):
+///   0 = IN_POCKET, 1 = EARLY, 2 = LATE
+pub const GRADE_MISS: i32 = 0i32
+pub const GRADE_OK: i32 = 1i32
+pub const GRADE_GREAT: i32 = 2i32
+pub const GRADE_PERFECT: i32 = 3i32
+
+pub const TIMING_IN_POCKET: i32 = 0i32
+pub const TIMING_EARLY: i32 = 1i32
+pub const TIMING_LATE: i32 = 2i32
+
+@derive(Copy)
+pub struct BarScoreSummary {
+    pub bar_num: i32
+    pub expected_count: u32
+    pub hit_count: u32
+    pub accuracy_bp: i32
+    pub pocket_bp: i32
+    pub in_key_bp: i32
+    pub score_bp: i32
+    pub mean_offset_x100_ms: i64
+    pub pocket_state: i32
+    pub locked: bool
+}
+
+/// Zero-JSON `<50ns` scalar hit classifier matching Frozen Contract 4:
+/// - low 2 bits = grade (`3=PERFECT`, `2=GREAT`, `1=OK`, `0=MISS`)
+/// - bits 2..3  = timing (`0=IN_POCKET`, `1=EARLY`, `2=LATE`)
+@budget(max_heap_allocs: 0)
+pub fn grade_hit_scalar(
+    expected_midi: i32,
+    detected_midi: i32,
+    cents_err: i32,
+    onset_err_ms: i32,
+    is_chord: i32,
+    chord_score_x1000: i32,
+) -> i32
+    ensures { r => (r & 3i32) >= 0i32 && (r & 3i32) <= 3i32 && ((r >> 2i32) & 3i32) <= 2i32 }
+{
+    let timing: i32 = if onset_err_ms < -18i32 {
+        TIMING_EARLY
+    } else if onset_err_ms > 18i32 {
+        TIMING_LATE
+    } else {
+        TIMING_IN_POCKET
+    }
+    let abs_ms = abs_i32(onset_err_ms)
+
+    let grade: i32 = if abs_ms > 90i32 {
+        GRADE_MISS
+    } else if is_chord != 0i32 {
+        if chord_score_x1000 < 500i32 {
+            GRADE_MISS
+        } else if chord_score_x1000 >= 850i32 && abs_ms <= 22i32 {
+            GRADE_PERFECT
+        } else if chord_score_x1000 >= 700i32 && abs_ms <= 45i32 {
+            GRADE_GREAT
+        } else {
+            GRADE_OK
+        }
+    } else {
+        if expected_midi < 0i32 || detected_midi < 0i32 {
+            GRADE_MISS
+        } else {
+            let semi_diff = clamp_i32(detected_midi - expected_midi, -120i32, 120i32)
+            let clamped_cents = clamp_i32(cents_err, -12000i32, 12000i32)
+            let total_cents = abs_i32(semi_diff * 100i32 + clamped_cents)
+            if total_cents > 65i32 {
+                GRADE_MISS
+            } else if total_cents <= 20i32 && abs_ms <= 18i32 {
+                GRADE_PERFECT
+            } else if total_cents <= 35i32 && abs_ms <= 40i32 {
+                GRADE_GREAT
+            } else {
+                GRADE_OK
+            }
+        }
+    }
+
+    (timing << 2i32) | grade
+}
+
+/// Riff Repeater speed progression rule (Frozen Contract 4):
+/// - `+5%` after 2 consecutive passes with `accuracy >= 95%` (`9500 bp`) and `pocket >= 85%` (`8500 bp`)
+/// - `-5%` if `accuracy < 65%` (`6500 bp`)
+/// - clamped to `25..100`
+/// Returns `(next_speed_pct, next_consecutive_qualifying_passes, qualifying_pass)`.
+@budget(max_heap_allocs: 0)
+pub fn compute_riff_repeater_next_speed(
+    current_speed_pct: i32,
+    prev_consecutive_qualifying: i32,
+    accuracy_bp: i32,
+    pocket_bp: i32,
+) -> (i32, i32, bool)
+    ensures { r => r.0 >= 25i32 && r.0 <= 100i32 && r.1 >= 0i32 }
+{
+    let base_speed = clamp_i32(current_speed_pct, 25i32, 100i32)
+    let prev_streak = if prev_consecutive_qualifying < 0i32 { 0i32 } else { prev_consecutive_qualifying }
+    let qualifies = accuracy_bp >= 9500i32 && pocket_bp >= 8500i32
+
+    if qualifies {
+        let streak = prev_streak + 1i32
+        if streak >= 2i32 {
+            let next_sp = clamp_i32(base_speed + 5i32, 25i32, 100i32)
+            return (next_sp, streak, true)
+        }
+        return (base_speed, streak, true)
+    }
+
+    if accuracy_bp < 6500i32 {
+        let next_sp = clamp_i32(base_speed - 5i32, 25i32, 100i32)
+        return (next_sp, 0i32, false)
+    }
+
+    (base_speed, 0i32, false)
+}
+
+/// Weighted comp bar score:
+/// `0.45 * pitch_chord + 0.35 * pocket + 0.12 * snr + 0.08 * boundary_continuity` (in `[0.0, 100.0]`).
+@budget(max_heap_allocs: 0)
+pub fn comp_bar_weighted_score(c: CompBarCand) -> f64
+    ensures { s => s >= 0.0 && s <= 100.0 }
+{
+    let pc = clamp_f64(c.pitch_chord, 0.0, 100.0)
+    let pk = clamp_f64(c.pocket, 0.0, 100.0)
+    let sn = clamp_f64(c.snr, 0.0, 100.0)
+    let bc = clamp_f64(c.boundary_continuity, 0.0, 100.0)
+    clamp_f64(0.45 * pc + 0.35 * pk + 0.12 * sn + 0.08 * bc, 0.0, 100.0)
+}
+
+/// Contract-verified multi-pass per-bar winner selector:
+/// - `requires` `num_passes > 0`
+/// - `ensures` `0 <= winner < num_passes`
+/// - Strictly prefers unclipped passes over clipped passes, maximizing
+///   `0.45*pitch_chord + 0.35*pocket + 0.12*snr + 0.08*boundary_continuity`.
+@budget(max_heap_allocs: 0)
+pub fn select_comp_bar_winner(
+    cands: [CompBarCand; 16],
+    num_passes: u64,
+) -> (u64, f64, bool)
+    requires num_passes > 0u64 && num_passes <= MAX_COMP_PASSES
+    ensures { r => r.0 < num_passes && r.1 >= 0.0 && r.1 <= 100.0 }
+{
+    let any_unclipped = false
+    let p: u64 = 0u64
+    while p < num_passes {
+        if !cands[p].clipped {
+            any_unclipped = true
+            break
+        }
+        p += 1u64
+    }
+
+    let best_idx: u64 = 0u64
+    let best_score: f64 = -1.0
+    let best_clipped = true
+
+    p = 0u64
+    while p < num_passes {
+        let cand = cands[p]
+        if any_unclipped && cand.clipped {
+            p += 1u64
+            continue
+        }
+        let sc = comp_bar_weighted_score(cand)
+        if sc > best_score {
+            best_score = sc
+            best_idx = p
+            best_clipped = cand.clipped
+        }
+        p += 1u64
+    }
+
+    let safe_score = clamp_f64(best_score, 0.0, 100.0)
+    (best_idx, safe_score, best_clipped)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pocket_state_str(st: i32) -> str {
+    if st == TIMING_EARLY {
+        "early"
+    } else if st == TIMING_LATE {
+        "late"
+    } else {
+        "in_pocket"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn normalize_pct_metric(val: f64, unit_scale: bool) -> f64 {
+    if !is_finite_f64(val) {
+        return 0.0
+    }
+    let scaled = if unit_scale { val * 100.0 } else { val }
+    clamp_f64(scaled, 0.0, 100.0)
+}
+
+/// Parse and score a single pass object `req` (either top-level or an item in `"passes"`),
+/// given `current_speed_pct`, `prev_streak`, `key`, `beats_per_bar`, `start_beat`, `has_end_beat`, `end_beat`,
+/// writing per-bar summaries into `bars_out` and returning
+/// `(ok, bar_count, pass_acc_bp, pass_pocket_bp, pass_inkey_bp, pass_score_bp, pass_mean_off_x100, pass_pocket_st, all_locked, next_speed, next_streak, qualifies)`.
+@budget(max_heap_allocs: 0)
+priv fn score_single_pass_obj(
+    req: [u8],
+    key: KeyInfo,
+    beats_per_bar: i32,
+    start_beat: f64,
+    has_end_beat: bool,
+    end_beat: f64,
+    current_speed_pct: i32,
+    prev_streak: i32,
+    lock_threshold_bp: i32,
+    mut bars_out: [BarScoreSummary; 64],
+) -> (bool, u64, i32, i32, i32, i32, i64, i32, bool, i32, i32, bool) {
+    let empty_bar = BarScoreSummary {
+        bar_num: 1i32,
+        expected_count: 0u32,
+        hit_count: 0u32,
+        accuracy_bp: 10000i32,
+        pocket_bp: 10000i32,
+        in_key_bp: 10000i32,
+        score_bp: 10000i32,
+        mean_offset_x100_ms: 0i64,
+        pocket_state: TIMING_IN_POCKET,
+        locked: true,
+    }
+    let k: u64 = 0u64
+    while k < MAX_MASTERY_BARS {
+        bars_out[k] = empty_bar
+        k += 1u64
+    }
+
+    let bpb_f = beats_per_bar.to_f64()
+    let base_bar_f = if start_beat >= 0.0 { (start_beat / bpb_f).to_i64() } else { 0i64 }
+    let sbf = json_get_i64(req, b"start_bar", (base_bar_f + 1i64))
+    let first_bar: i32 = if sbf.1 < 1i64 { 1i32 } else { sbf.1.to_i32() }
+
+    // Check if pre-aggregated `"bars"` array was supplied directly without `"hits"`
+    let hits_f = json_find_field(req, b"hits")
+    let ev_f = json_find_field(req, b"events")
+    let pre_bars_f = json_find_field(req, b"bars")
+
+    if !hits_f.0 && !ev_f.0 && pre_bars_f.0 {
+        let arr = req[pre_bars_f.1..pre_bars_f.2]
+        let p = skip_ws(arr, 0u64)
+        if p >= arr.len() || arr[p] != '[' {
+            return (false, 0u64, 0i32, 0i32, 0i32, 0i32, 0i64, 0i32, false, current_speed_pct, 0i32, false)
+        }
+        p = skip_ws(arr, p + 1u64)
+        let b_cnt: u64 = 0u64
+        let sum_acc: i64 = 0i64
+        let sum_pock: i64 = 0i64
+        let sum_ik: i64 = 0i64
+        let sum_sc: i64 = 0i64
+        let sum_off: i64 = 0i64
+        let all_locked = true
+
+        while p < arr.len() && arr[p] != ']' && b_cnt < MAX_MASTERY_BARS {
+            let item = json_scan_value(arr, p)
+            if !item.4 {
+                break
+            }
+            let obj = arr[item.0..item.1]
+            let bn = json_get_i64(obj, b"bar", (first_bar.to_i64() + b_cnt.to_i64())).1.to_i32()
+            let acc_f = json_get_f64(obj, b"accuracy_pct", -1.0)
+            let acc_pct = if acc_f.0 {
+                clamp_f64(acc_f.1, 0.0, 100.0)
+            } else {
+                clamp_f64(json_get_f64(obj, b"accuracy", 100.0).1, 0.0, 100.0)
+            }
+            let pock_f = json_get_f64(obj, b"pocket_pct", -1.0)
+            let pock_pct = if pock_f.0 {
+                clamp_f64(pock_f.1, 0.0, 100.0)
+            } else {
+                clamp_f64(json_get_f64(obj, b"pocket", 90.0).1, 0.0, 100.0)
+            }
+            let ik_pct = clamp_f64(json_get_f64(obj, b"in_key_pct", 100.0).1, 0.0, 100.0)
+            let m_off = clamp_f64(json_get_f64(obj, b"mean_offset_ms", 0.0).1, -500.0, 500.0)
+
+            let acc_bp = round_even_i64(acc_pct * 100.0).to_i32()
+            let pock_bp = round_even_i64(pock_pct * 100.0).to_i32()
+            let ik_bp = round_even_i64(ik_pct * 100.0).to_i32()
+            let sc_f = json_get_i64(obj, b"score_bp", -1i64)
+            let sc_bp = if sc_f.0 && sc_f.1 >= 0i64 {
+                clamp_i32(sc_f.1.to_i32(), 0i32, 10000i32)
+            } else {
+                clamp_i32(round_even_i64(0.60 * acc_bp.to_f64() + 0.30 * pock_bp.to_f64() + 0.10 * ik_bp.to_f64()).to_i32(), 0i32, 10000i32)
+            }
+            let pst = if m_off < -12.0 {
+                TIMING_EARLY
+            } else if m_off > 12.0 {
+                TIMING_LATE
+            } else {
+                TIMING_IN_POCKET
+            }
+            let lck = sc_bp >= lock_threshold_bp && acc_bp >= 9000i32 && pock_bp >= 8000i32
+            if !lck {
+                all_locked = false
+            }
+            let off_x100 = round_even_i64(m_off * 100.0)
+            bars_out[b_cnt] = BarScoreSummary {
+                bar_num: bn,
+                expected_count: 1u32,
+                hit_count: if acc_bp > 0i32 { 1u32 } else { 0u32 },
+                accuracy_bp: acc_bp,
+                pocket_bp: pock_bp,
+                in_key_bp: ik_bp,
+                score_bp: sc_bp,
+                mean_offset_x100_ms: off_x100,
+                pocket_state: pst,
+                locked: lck,
+            }
+            sum_acc += acc_bp.to_i64()
+            sum_pock += pock_bp.to_i64()
+            sum_ik += ik_bp.to_i64()
+            sum_sc += sc_bp.to_i64()
+            sum_off += off_x100
+            b_cnt += 1u64
+
+            p = skip_ws(arr, item.2)
+            if p < arr.len() && arr[p] == ',' {
+                p = skip_ws(arr, p + 1u64)
+            }
+        }
+        if b_cnt == 0u64 {
+            return (false, 0u64, 0i32, 0i32, 0i32, 0i32, 0i64, 0i32, false, current_speed_pct, 0i32, false)
+        }
+        let n_i64 = b_cnt.to_i64()
+        let p_acc = (sum_acc / n_i64).to_i32()
+        let p_pock = (sum_pock / n_i64).to_i32()
+        let p_ik = (sum_ik / n_i64).to_i32()
+        let p_sc = (sum_sc / n_i64).to_i32()
+        let p_off = sum_off / n_i64
+        let p_st = if p_off < -1200i64 {
+            TIMING_EARLY
+        } else if p_off > 1200i64 {
+            TIMING_LATE
+        } else {
+            TIMING_IN_POCKET
+        }
+        let rr = compute_riff_repeater_next_speed(current_speed_pct, prev_streak, p_acc, p_pock)
+        return (true, b_cnt, p_acc, p_pock, p_ik, p_sc, p_off, p_st, all_locked, rr.0, rr.1, rr.2)
+    }
+
+    let src_f = if hits_f.0 { hits_f } else { ev_f }
+    if !src_f.0 {
+        return (false, 0u64, 0i32, 0i32, 0i32, 0i32, 0i64, 0i32, false, current_speed_pct, 0i32, false)
+    }
+
+    let arr = req[src_f.1..src_f.2]
+    let p = skip_ws(arr, 0u64)
+    if p >= arr.len() || arr[p] != '[' {
+        return (false, 0u64, 0i32, 0i32, 0i32, 0i32, 0i64, 0i32, false, current_speed_pct, 0i32, false)
+    }
+
+    // Per-bar accumulators for up to 64 bars starting at `first_bar`
+    let exp_cnt: [u32; 64] = [0u32; 64]
+    let det_cnt: [u32; 64] = [0u32; 64]
+    let inkey_cnt: [u32; 64] = [0u32; 64]
+    let acc_sum_bp: [i64; 64] = [0i64; 64]
+    let pock_sum_bp: [i64; 64] = [0i64; 64]
+    let off_sum_x100: [i64; 64] = [0i64; 64]
+
+    let max_bar_seen: i32 = first_bar
+    if has_end_beat && end_beat > start_beat {
+        let span_bars = round_even_i64((end_beat - start_beat) / bpb_f).to_i32()
+        if span_bars > 1i32 {
+            let cand_last = first_bar + span_bars - 1i32
+            if cand_last < first_bar + 64i32 {
+                max_bar_seen = cand_last
+            }
+        }
+    }
+
+    p = skip_ws(arr, p + 1u64)
+    let total_notes: u64 = 0u64
+    while p < arr.len() && arr[p] != ']' {
+        let item = json_scan_value(arr, p)
+        if !item.4 {
+            break
+        }
+        let h = arr[item.0..item.1]
+
+        // Determine 1-based bar number
+        let bar_f = json_get_i64(h, b"bar", -1i64)
+        let bar_num: i32 = if bar_f.0 && bar_f.1 >= 1i64 {
+            bar_f.1.to_i32()
+        } else {
+            let bt_f = json_get_f64(h, b"beat", start_beat)
+            let bt = if bt_f.1 < 0.0 { 0.0 } else { bt_f.1 }
+            ((bt / bpb_f).to_i64() + 1i64).to_i32()
+        }
+
+        if bar_num >= first_bar && bar_num < first_bar + 64i32 {
+            let idx = (bar_num - first_bar).to_u64()
+            if bar_num > max_bar_seen {
+                max_bar_seen = bar_num
+            }
+
+            let exp_m_f = json_get_i64(h, b"expected_midi", -999i64)
+            let exp_midi: i32 = if exp_m_f.0 {
+                exp_m_f.1.to_i32()
+            } else {
+                let ep2 = json_get_i64(h, b"expected_pitch", -999i64)
+                if ep2.0 {
+                    ep2.1.to_i32()
+                } else {
+                    json_get_i64(h, b"pitch", 60i64).1.to_i32()
+                }
+            }
+
+            let missed_flag = json_get_bool(h, b"missed", false)
+            let hit_flag = json_get_bool(h, b"hit", true)
+            let det_m_f = json_get_i64(h, b"detected_midi", -999i64)
+            let det_m2_f = json_get_i64(h, b"detected_pitch", -999i64)
+            let det_midi: i32 = if missed_flag.0 && missed_flag.1 {
+                -1i32
+            } else if hit_flag.0 && !hit_flag.1 {
+                -1i32
+            } else if det_m_f.0 {
+                det_m_f.1.to_i32()
+            } else if det_m2_f.0 {
+                det_m2_f.1.to_i32()
+            } else {
+                exp_midi
+            }
+
+            let cents_f = json_get_f64(h, b"cents_err", 0.0)
+            let cents_err: i32 = if cents_f.0 {
+                round_even_i64(cents_f.1).to_i32()
+            } else {
+                round_even_i64(json_get_f64(h, b"cents", 0.0).1).to_i32()
+            }
+
+            let on_f = json_get_f64(h, b"onset_err_ms", 0.0)
+            let onset_ms_f = if on_f.0 {
+                on_f.1
+            } else {
+                json_get_f64(h, b"offset_ms", 0.0).1
+            }
+            let onset_ms_i = round_even_i64(clamp_f64(onset_ms_f, -5000.0, 5000.0)).to_i32()
+
+            let is_ch_b = json_get_bool(h, b"is_chord", false)
+            let is_ch_i = json_get_i64(h, b"is_chord", 0i64)
+            let is_chord: i32 = if (is_ch_b.0 && is_ch_b.1) || (is_ch_i.0 && is_ch_i.1 != 0i64) {
+                1i32
+            } else {
+                0i32
+            }
+
+            let cs_x1000_f = json_get_i64(h, b"chord_score_x1000", -1i64)
+            let chord_x1000: i32 = if cs_x1000_f.0 && cs_x1000_f.1 >= 0i64 {
+                clamp_i32(cs_x1000_f.1.to_i32(), 0i32, 1000i32)
+            } else {
+                let cs_f = json_get_f64(h, b"chord_score", 1.0)
+                let raw_cs = if cs_f.1 > 1.0 { cs_f.1 * 10.0 } else { cs_f.1 * 1000.0 }
+                clamp_i32(round_even_i64(raw_cs).to_i32(), 0i32, 1000i32)
+            }
+
+            let packed = grade_hit_scalar(exp_midi, det_midi, cents_err, onset_ms_i, is_chord, chord_x1000)
+            let grade = packed & 3i32
+
+            let credit_bp: i64 = match grade {
+                3i32 => 10000i64,
+                2i32 => 9600i64,
+                1i32 => 7500i64,
+                _ => 0i64,
+            }
+
+            let pock_note_bp: i64 = if grade == GRADE_MISS {
+                0i64
+            } else {
+                let pen = round_even_i64(abs_f64(onset_ms_f) * 125.0)
+                if pen >= 10000i64 { 0i64 } else { 10000i64 - pen }
+            }
+
+            exp_cnt[idx] += 1u32
+            acc_sum_bp[idx] += credit_bp
+            pock_sum_bp[idx] += pock_note_bp
+
+            if det_midi >= 0i32 && grade != GRADE_MISS {
+                det_cnt[idx] += 1u32
+                off_sum_x100[idx] += round_even_i64(clamp_f64(onset_ms_f, -500.0, 500.0) * 100.0)
+                let det_pc = ((det_midi % 12i32 + 12i32) % 12i32).to_u8()
+                if is_chord != 0i32 || is_pc_in_key(det_pc, key) {
+                    inkey_cnt[idx] += 1u32
+                }
+            } else if det_midi >= 0i32 {
+                let det_pc = ((det_midi % 12i32 + 12i32) % 12i32).to_u8()
+                if is_pc_in_key(det_pc, key) {
+                    inkey_cnt[idx] += 1u32
+                }
+                det_cnt[idx] += 1u32
+                off_sum_x100[idx] += round_even_i64(clamp_f64(onset_ms_f, -500.0, 500.0) * 100.0)
+            }
+
+            total_notes += 1u64
+        }
+
+        p = skip_ws(arr, item.2)
+        if p < arr.len() && arr[p] == ',' {
+            p = skip_ws(arr, p + 1u64)
+        }
+    }
+
+    if total_notes == 0u64 && (!has_end_beat || end_beat <= start_beat) {
+        return (false, 0u64, 0i32, 0i32, 0i32, 0i32, 0i64, 0i32, false, current_speed_pct, 0i32, false)
+    }
+
+    let bar_count = (max_bar_seen - first_bar + 1i32).to_u64()
+    let tot_exp: i64 = 0i64
+    let tot_det: i64 = 0i64
+    let tot_inkey: i64 = 0i64
+    let tot_acc_bp: i64 = 0i64
+    let tot_pock_bp: i64 = 0i64
+    let tot_off_x100: i64 = 0i64
+    let all_locked = true
+
+    let b_i: u64 = 0u64
+    while b_i < bar_count {
+        let e = exp_cnt[b_i].to_i64()
+        let d = det_cnt[b_i].to_i64()
+        let ik = inkey_cnt[b_i].to_i64()
+        let bn = first_bar + b_i.to_i32()
+
+        if e == 0i64 {
+            bars_out[b_i] = BarScoreSummary {
+                bar_num: bn,
+                expected_count: 0u32,
+                hit_count: 0u32,
+                accuracy_bp: 10000i32,
+                pocket_bp: 10000i32,
+                in_key_bp: 10000i32,
+                score_bp: 10000i32,
+                mean_offset_x100_ms: 0i64,
+                pocket_state: TIMING_IN_POCKET,
+                locked: true,
+            }
+        } else {
+            let acc_bp = clamp_i32(((acc_sum_bp[b_i] + e / 2i64) / e).to_i32(), 0i32, 10000i32)
+            let pock_bp = clamp_i32(((pock_sum_bp[b_i] + e / 2i64) / e).to_i32(), 0i32, 10000i32)
+            let ik_bp = if d > 0i64 {
+                clamp_i32(((ik * 10000i64 + d / 2i64) / d).to_i32(), 0i32, 10000i32)
+            } else {
+                0i32
+            }
+            let sc_bp = clamp_i32(
+                round_even_i64(0.60 * acc_bp.to_f64() + 0.30 * pock_bp.to_f64() + 0.10 * ik_bp.to_f64()).to_i32(),
+                0i32,
+                10000i32,
+            )
+            let mean_off_x100 = if d > 0i64 { off_sum_x100[b_i] / d } else { 0i64 }
+            let pst = if mean_off_x100 < -1200i64 {
+                TIMING_EARLY
+            } else if mean_off_x100 > 1200i64 {
+                TIMING_LATE
+            } else {
+                TIMING_IN_POCKET
+            }
+            let lck = sc_bp >= lock_threshold_bp && acc_bp >= 9000i32 && pock_bp >= 8000i32
+            if !lck {
+                all_locked = false
+            }
+            bars_out[b_i] = BarScoreSummary {
+                bar_num: bn,
+                expected_count: exp_cnt[b_i],
+                hit_count: det_cnt[b_i],
+                accuracy_bp: acc_bp,
+                pocket_bp: pock_bp,
+                in_key_bp: ik_bp,
+                score_bp: sc_bp,
+                mean_offset_x100_ms: mean_off_x100,
+                pocket_state: pst,
+                locked: lck,
+            }
+            tot_exp += e
+            tot_det += d
+            tot_inkey += ik
+            tot_acc_bp += acc_sum_bp[b_i]
+            tot_pock_bp += pock_sum_bp[b_i]
+            tot_off_x100 += off_sum_x100[b_i]
+        }
+        b_i += 1u64
+    }
+
+    let p_acc = if tot_exp > 0i64 {
+        clamp_i32(((tot_acc_bp + tot_exp / 2i64) / tot_exp).to_i32(), 0i32, 10000i32)
+    } else {
+        10000i32
+    }
+    let p_pock = if tot_exp > 0i64 {
+        clamp_i32(((tot_pock_bp + tot_exp / 2i64) / tot_exp).to_i32(), 0i32, 10000i32)
+    } else {
+        10000i32
+    }
+    let p_ik = if tot_det > 0i64 {
+        clamp_i32(((tot_inkey * 10000i64 + tot_det / 2i64) / tot_det).to_i32(), 0i32, 10000i32)
+    } else if tot_exp == 0i64 {
+        10000i32
+    } else {
+        0i32
+    }
+    let p_sc = clamp_i32(
+        round_even_i64(0.60 * p_acc.to_f64() + 0.30 * p_pock.to_f64() + 0.10 * p_ik.to_f64()).to_i32(),
+        0i32,
+        10000i32,
+    )
+    let p_off = if tot_det > 0i64 { tot_off_x100 / tot_det } else { 0i64 }
+    let p_st = if p_off < -1200i64 {
+        TIMING_EARLY
+    } else if p_off > 1200i64 {
+        TIMING_LATE
+    } else {
+        TIMING_IN_POCKET
+    }
+
+    let rr = compute_riff_repeater_next_speed(current_speed_pct, prev_streak, p_acc, p_pock)
+    (true, bar_count, p_acc, p_pock, p_ik, p_sc, p_off, p_st, all_locked, rr.0, rr.1, rr.2)
+}
+
+/// Score a loop pass request JSON and serialize result JSON into `out`.
+/// Returns `true` on valid request, `false` on malformed input.
+pub fn score_pass_json(req_raw: [u8], mut out: std.bytes.Bytes) -> bool {
+    let tb = trim_bounds(req_raw)
+    if tb.0 >= tb.1 {
+        return false
+    }
+    let req = req_raw[tb.0..tb.1]
+    if req[0] != '{' {
+        return false
+    }
+
+    let kf = json_find_field(req, b"key")
+    let key = if kf.0 { parse_key_info(req[kf.1..kf.2]) } else { KeyInfo { root_pc: 0u8, is_minor: false, use_flats: false } }
+
+    let bpb_raw = json_get_i64(req, b"beats_per_bar", 4i64).1
+    let beats_per_bar = clamp_i32(bpb_raw.to_i32(), 1i32, 16i32)
+
+    let start_beat = json_get_f64(req, b"start_beat", 0.0).1
+    let ebf = json_get_f64(req, b"end_beat", 0.0)
+
+    let sp_f = json_get_i64(req, b"speed_pct", -1i64)
+    let cur_speed = if sp_f.0 {
+        clamp_i32(sp_f.1.to_i32(), 25i32, 100i32)
+    } else {
+        clamp_i32(json_get_i64(req, b"current_speed_pct", 100i64).1.to_i32(), 25i32, 100i32)
+    }
+
+    let cqp = json_get_i64(req, b"consecutive_qualifying_passes", -1i64)
+    let st2 = json_get_i64(req, b"streak_passes", -1i64)
+    let st3 = json_get_i64(req, b"prev_qualifying_passes", 0i64)
+    let streak: i32 = if cqp.0 {
+        clamp_i32(cqp.1.to_i32(), 0i32, 1000i32)
+    } else if st2.0 {
+        clamp_i32(st2.1.to_i32(), 0i32, 1000i32)
+    } else {
+        clamp_i32(st3.1.to_i32(), 0i32, 1000i32)
+    }
+
+    // Also inspect optional `"history"` array of prior `{accuracy_pct, pocket_pct}` passes
+    let hist_f = json_find_field(req, b"history")
+    if !cqp.0 && !st2.0 && hist_f.0 {
+        let harr = req[hist_f.1..hist_f.2]
+        let hp = skip_ws(harr, 0u64)
+        if hp < harr.len() && harr[hp] == '[' {
+            hp = skip_ws(harr, hp + 1u64)
+            let h_streak: i32 = 0i32
+            while hp < harr.len() && harr[hp] != ']' {
+                let hi = json_scan_value(harr, hp)
+                if !hi.4 { break }
+                let hobj = harr[hi.0..hi.1]
+                let hacc = json_get_f64(hobj, b"accuracy_pct", json_get_f64(hobj, b"accuracy", 0.0).1).1
+                let hpock = json_get_f64(hobj, b"pocket_pct", json_get_f64(hobj, b"pocket", 0.0).1).1
+                if hacc >= 95.0 && hpock >= 85.0 {
+                    h_streak += 1i32
+                } else {
+                    h_streak = 0i32
+                }
+                hp = skip_ws(harr, hi.2)
+                if hp < harr.len() && harr[hp] == ',' {
+                    hp = skip_ws(harr, hp + 1u64)
+                }
+            }
+            streak = h_streak
+        }
+    }
+
+    let ltf = json_get_f64(req, b"lock_threshold_pct", 90.0)
+    let lock_bp = clamp_i32(round_even_i64(ltf.1 * 100.0).to_i32(), 5000i32, 10000i32)
+
+    let dummy_bar = BarScoreSummary {
+        bar_num: 1i32,
+        expected_count: 0u32,
+        hit_count: 0u32,
+        accuracy_bp: 0i32,
+        pocket_bp: 0i32,
+        in_key_bp: 0i32,
+        score_bp: 0i32,
+        mean_offset_x100_ms: 0i64,
+        pocket_state: 0i32,
+        locked: false,
+    }
+    let bars: [BarScoreSummary; 64] = [dummy_bar; 64]
+
+    // Support multi-pass sequence `"passes": [...]` OR single-pass `"hits"` / `"bars"`
+    let passes_f = json_find_field(req, b"passes")
+    let res = if passes_f.0 {
+        let parr = req[passes_f.1..passes_f.2]
+        let pp = skip_ws(parr, 0u64)
+        if pp >= parr.len() || parr[pp] != '[' {
+            return false
+        }
+        pp = skip_ws(parr, pp + 1u64)
+        let sp_run = cur_speed
+        let st_run = streak
+        let last_r = (false, 0u64, 0i32, 0i32, 0i32, 0i32, 0i64, 0i32, false, cur_speed, streak, false)
+        let any_pass = false
+        while pp < parr.len() && parr[pp] != ']' {
+            let pi = json_scan_value(parr, pp)
+            if !pi.4 { break }
+            let pobj = parr[pi.0..pi.1]
+            let r = score_single_pass_obj(
+                pobj,
+                key,
+                beats_per_bar,
+                start_beat,
+                ebf.0,
+                ebf.1,
+                sp_run,
+                st_run,
+                lock_bp,
+                mut bars,
+            )
+            if !r.0 {
+                return false
+            }
+            sp_run = r.9
+            st_run = if r.10 >= 2i32 { 0i32 } else { r.10 }
+            last_r = r
+            any_pass = true
+            pp = skip_ws(parr, pi.2)
+            if pp < parr.len() && parr[pp] == ',' {
+                pp = skip_ws(parr, pp + 1u64)
+            }
+        }
+        if !any_pass {
+            return false
+        }
+        last_r
+    } else {
+        score_single_pass_obj(
+            req,
+            key,
+            beats_per_bar,
+            start_beat,
+            ebf.0,
+            ebf.1,
+            cur_speed,
+            streak,
+            lock_bp,
+            mut bars,
+        )
+    }
+
+    if !res.0 {
+        return false
+    }
+
+    let bar_count = res.1
+    let p_acc = res.2
+    let p_pock = res.3
+    let p_ik = res.4
+    let p_sc = res.5
+    let p_off_x100 = res.6
+    let p_st = res.7
+    let all_locked = res.8
+    let next_speed = res.9
+    let next_streak = res.10
+    let qualifies = res.11
+
+    out.push_str("{\"ok\":true,\"score_bp\":")
+    push_i64(mut out, p_sc.to_i64())
+    out.push_str(",\"score_pct\":")
+    push_f64_dp(mut out, p_sc.to_f64() / 100.0, 2u8)
+    out.push_str(",\"accuracy_pct\":")
+    push_f64_dp(mut out, p_acc.to_f64() / 100.0, 2u8)
+    out.push_str(",\"pocket_pct\":")
+    push_f64_dp(mut out, p_pock.to_f64() / 100.0, 2u8)
+    out.push_str(",\"in_key_pct\":")
+    push_f64_dp(mut out, p_ik.to_f64() / 100.0, 2u8)
+    out.push_str(",\"mean_offset_ms\":")
+    push_f64_dp(mut out, p_off_x100.to_f64() / 100.0, 2u8)
+    out.push_str(",\"pocket_state\":\"")
+    out.push_str(pocket_state_str(p_st))
+    out.push_str("\",\"locked\":")
+    out.push_str(if all_locked { "true" } else { "false" })
+    out.push_str(",\"all_bars_locked\":")
+    out.push_str(if all_locked { "true" } else { "false" })
+    out.push_str(",\"speed_pct\":")
+    push_i64(mut out, cur_speed.to_i64())
+    out.push_str(",\"next_speed_pct\":")
+    push_i64(mut out, next_speed.to_i64())
+    out.push_str(",\"qualifying_pass\":")
+    out.push_str(if qualifies { "true" } else { "false" })
+    out.push_str(",\"consecutive_qualifying_passes\":")
+    push_i64(mut out, next_streak.to_i64())
+
+    out.push_str(",\"bars\":[")
+    let i: u64 = 0u64
+    while i < bar_count {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let b = bars[i]
+        out.push_str("{\"bar\":")
+        push_i64(mut out, b.bar_num.to_i64())
+        out.push_str(",\"score_bp\":")
+        push_i64(mut out, b.score_bp.to_i64())
+        out.push_str(",\"score_pct\":")
+        push_f64_dp(mut out, b.score_bp.to_f64() / 100.0, 2u8)
+        out.push_str(",\"locked\":")
+        out.push_str(if b.locked { "true" } else { "false" })
+        out.push_str(",\"pocket_state\":\"")
+        out.push_str(pocket_state_str(b.pocket_state))
+        out.push_str("\",\"mean_offset_ms\":")
+        push_f64_dp(mut out, b.mean_offset_x100_ms.to_f64() / 100.0, 2u8)
+        out.push_str(",\"in_key_pct\":")
+        push_f64_dp(mut out, b.in_key_bp.to_f64() / 100.0, 2u8)
+        out.push_str(",\"accuracy_pct\":")
+        push_f64_dp(mut out, b.accuracy_bp.to_f64() / 100.0, 2u8)
+        out.push_str(",\"pocket_pct\":")
+        push_f64_dp(mut out, b.pocket_bp.to_f64() / 100.0, 2u8)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("],\"bar_mastery\":{")
+    i = 0u64
+    while i < bar_count {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let b = bars[i]
+        out.push_byte('"')
+        push_i64(mut out, b.bar_num.to_i64())
+        out.push_str("\":{\"score_pct\":")
+        push_f64_dp(mut out, b.score_bp.to_f64() / 100.0, 2u8)
+        out.push_str(",\"locked\":")
+        out.push_str(if b.locked { "true" } else { "false" })
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("}}")
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_comp_bar_cand(obj: [u8]) -> CompBarCand {
+    let pc_f = json_get_f64(obj, b"pitch_chord", -1.0)
+    let pc2_f = json_get_f64(obj, b"accuracy_pct", -1.0)
+    let pc3_f = json_get_f64(obj, b"pitch", 0.0)
+    let raw_pc = if pc_f.0 { pc_f.1 } else if pc2_f.0 { pc2_f.1 } else { pc3_f.1 }
+
+    let pk_f = json_get_f64(obj, b"pocket", -1.0)
+    let pk2_f = json_get_f64(obj, b"pocket_pct", 0.0)
+    let raw_pk = if pk_f.0 { pk_f.1 } else { pk2_f.1 }
+
+    let sn_f = json_get_f64(obj, b"snr", -1.0)
+    let sn_db_f = json_get_f64(obj, b"snr_db", -1.0)
+    let raw_sn = if sn_f.0 {
+        sn_f.1
+    } else if sn_db_f.0 {
+        clamp_f64((sn_db_f.1 - 6.0) / 36.0 * 100.0, 0.0, 100.0)
+    } else {
+        85.0
+    }
+
+    let bc_f = json_get_f64(obj, b"boundary_continuity", -1.0)
+    let bc2_f = json_get_f64(obj, b"continuity", 90.0)
+    let raw_bc = if bc_f.0 { bc_f.1 } else { bc2_f.1 }
+
+    // Detect 0.0..1.0 normalized unit scale vs 0.0..100.0 percentage scale
+    let unit_scale = raw_pc > 0.0 && raw_pc <= 1.0 && raw_pk <= 1.0 && (!sn_f.0 || sn_f.1 <= 1.0) && (!bc_f.0 || bc_f.1 <= 1.0)
+
+    let clip_b = json_get_bool(obj, b"clipped", false)
+    let peak_f = json_get_f64(obj, b"peak_dbfs", -12.0)
+    let clipped = (clip_b.0 && clip_b.1) || (peak_f.0 && peak_f.1 >= -0.1)
+
+    CompBarCand {
+        pitch_chord: normalize_pct_metric(raw_pc, unit_scale),
+        pocket: normalize_pct_metric(raw_pk, unit_scale),
+        snr: if sn_db_f.0 && !sn_f.0 { raw_sn } else { normalize_pct_metric(raw_sn, unit_scale) },
+        boundary_continuity: normalize_pct_metric(raw_bc, unit_scale),
+        clipped,
+    }
+}
+
+/// Multi-pass per-bar auto-comp winner selector (`nova_riff_select_comp`).
+/// Returns `true` on success, `false` on malformed/empty request.
+pub fn select_comp_json(req_raw: [u8], mut out: std.bytes.Bytes) -> bool {
+    let tb = trim_bounds(req_raw)
+    if tb.0 >= tb.1 {
+        return false
+    }
+    let req = req_raw[tb.0..tb.1]
+    if req[0] != '{' {
+        return false
+    }
+
+    let lock_thresh = clamp_f64(json_get_f64(req, b"lock_threshold_pct", 90.0).1, 50.0, 100.0)
+
+    let zero_cand = CompBarCand {
+        pitch_chord: 0.0,
+        pocket: 0.0,
+        snr: 0.0,
+        boundary_continuity: 0.0,
+        clipped: true,
+    }
+    // Flat grid `[MAX_COMP_BARS * MAX_COMP_PASSES]` = 64 * 16 = 1024 entries
+    let grid: [CompBarCand; 1024] = [zero_cand; 1024]
+    let num_passes: u64 = 0u64
+    let num_bars: u64 = 0u64
+
+    let passes_f = json_find_field(req, b"passes")
+    let bars_f = json_find_field(req, b"bars")
+
+    if passes_f.0 {
+        let parr = req[passes_f.1..passes_f.2]
+        let pp = skip_ws(parr, 0u64)
+        if pp >= parr.len() || parr[pp] != '[' {
+            return false
+        }
+        pp = skip_ws(parr, pp + 1u64)
+        while pp < parr.len() && parr[pp] != ']' && num_passes < MAX_COMP_PASSES {
+            let pi = json_scan_value(parr, pp)
+            if !pi.4 { break }
+            let p_slice = parr[pi.0..pi.1]
+            // Each pass can be `{"bars": [...]}` OR directly `[bar0, bar1, ...]`
+            let b_arr: [u8] = if !p_slice.is_empty() && p_slice[0] == '[' {
+                p_slice
+            } else {
+                let bf = json_find_field(p_slice, b"bars")
+                if !bf.0 {
+                    return false
+                }
+                p_slice[bf.1..bf.2]
+            }
+
+            let bp = skip_ws(b_arr, 0u64)
+            if bp >= b_arr.len() || b_arr[bp] != '[' {
+                return false
+            }
+            bp = skip_ws(b_arr, bp + 1u64)
+            let b_idx: u64 = 0u64
+            while bp < b_arr.len() && b_arr[bp] != ']' && b_idx < MAX_COMP_BARS {
+                let bi = json_scan_value(b_arr, bp)
+                if !bi.4 { break }
+                grid[b_idx * MAX_COMP_PASSES + num_passes] = parse_comp_bar_cand(b_arr[bi.0..bi.1])
+                b_idx += 1u64
+                bp = skip_ws(b_arr, bi.2)
+                if bp < b_arr.len() && b_arr[bp] == ',' {
+                    bp = skip_ws(b_arr, bp + 1u64)
+                }
+            }
+            if b_idx > num_bars {
+                num_bars = b_idx
+            }
+            num_passes += 1u64
+            pp = skip_ws(parr, pi.2)
+            if pp < parr.len() && parr[pp] == ',' {
+                pp = skip_ws(parr, pp + 1u64)
+            }
+        }
+    } else if bars_f.0 {
+        let barr = req[bars_f.1..bars_f.2]
+        let bp = skip_ws(barr, 0u64)
+        if bp >= barr.len() || barr[bp] != '[' {
+            return false
+        }
+        bp = skip_ws(barr, bp + 1u64)
+        while bp < barr.len() && barr[bp] != ']' && num_bars < MAX_COMP_BARS {
+            let bi = json_scan_value(barr, bp)
+            if !bi.4 { break }
+            let b_slice = barr[bi.0..bi.1]
+            let c_arr: [u8] = if !b_slice.is_empty() && b_slice[0] == '[' {
+                b_slice
+            } else {
+                let cf = json_find_field(b_slice, b"passes")
+                let cf2 = json_find_field(b_slice, b"candidates")
+                if cf.0 {
+                    b_slice[cf.1..cf.2]
+                } else if cf2.0 {
+                    b_slice[cf2.1..cf2.2]
+                } else {
+                    return false
+                }
+            }
+            let cp = skip_ws(c_arr, 0u64)
+            if cp >= c_arr.len() || c_arr[cp] != '[' {
+                return false
+            }
+            cp = skip_ws(c_arr, cp + 1u64)
+            let p_idx: u64 = 0u64
+            while cp < c_arr.len() && c_arr[cp] != ']' && p_idx < MAX_COMP_PASSES {
+                let ci = json_scan_value(c_arr, cp)
+                if !ci.4 { break }
+                grid[num_bars * MAX_COMP_PASSES + p_idx] = parse_comp_bar_cand(c_arr[ci.0..ci.1])
+                p_idx += 1u64
+                cp = skip_ws(c_arr, ci.2)
+                if cp < c_arr.len() && c_arr[cp] == ',' {
+                    cp = skip_ws(c_arr, cp + 1u64)
+                }
+            }
+            if p_idx > num_passes {
+                num_passes = p_idx
+            }
+            num_bars += 1u64
+            bp = skip_ws(barr, bi.2)
+            if bp < barr.len() && barr[bp] == ',' {
+                bp = skip_ws(barr, bp + 1u64)
+            }
+        }
+    } else {
+        return false
+    }
+
+    if num_passes == 0u64 || num_bars == 0u64 {
+        return false
+    }
+
+    let winners: [u64; 64] = [0u64; 64]
+    let bar_scores_x100: [i64; 64] = [0i64; 64]
+    let bar_locked: [bool; 64] = [false; 64]
+    let all_locked = true
+    let score_sum: f64 = 0.0
+
+    let row: [CompBarCand; 16] = [zero_cand; 16]
+    let b: u64 = 0u64
+    while b < num_bars {
+        let p: u64 = 0u64
+        while p < num_passes {
+            row[p] = grid[b * MAX_COMP_PASSES + p]
+            p += 1u64
+        }
+        let sel = select_comp_bar_winner(row, num_passes)
+        winners[b] = sel.0
+        bar_scores_x100[b] = round_even_i64(sel.1 * 100.0)
+        let lck = !sel.2 && (bar_scores_x100[b].to_f64() / 100.0) >= lock_thresh
+        bar_locked[b] = lck
+        if !lck {
+            all_locked = false
+        }
+        score_sum += sel.1
+        b += 1u64
+    }
+
+    let comp_score = score_sum / num_bars.to_f64()
+
+    out.push_str("{\"ok\":true,\"num_passes\":")
+    push_u64(mut out, num_passes)
+    out.push_str(",\"num_bars\":")
+    push_u64(mut out, num_bars)
+    out.push_str(",\"winners\":[")
+    b = 0u64
+    while b < num_bars {
+        if b > 0u64 { out.push_byte(',') }
+        push_u64(mut out, winners[b])
+        b += 1u64
+    }
+    out.push_str("],\"bar_scores_pct\":[")
+    b = 0u64
+    while b < num_bars {
+        if b > 0u64 { out.push_byte(',') }
+        push_f64_dp(mut out, bar_scores_x100[b].to_f64() / 100.0, 2u8)
+        b += 1u64
+    }
+    out.push_str("],\"bar_locked\":[")
+    b = 0u64
+    while b < num_bars {
+        if b > 0u64 { out.push_byte(',') }
+        out.push_str(if bar_locked[b] { "true" } else { "false" })
+        b += 1u64
+    }
+    out.push_str("],\"all_bars_locked\":")
+    out.push_str(if all_locked { "true" } else { "false" })
+    out.push_str(",\"comp_score_pct\":")
+    push_f64_dp(mut out, comp_score, 2u8)
+    out.push_byte('}')
+    true
+}

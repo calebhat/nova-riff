@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test-arch:
+    name: Full C++20 Build & CTest (Arch Linux)
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install system dependencies
+        run: |
+          pacman -Syu --noconfirm \
+            base-devel \
+            cmake \
+            ninja \
+            git \
+            pkgconf \
+            sdl3 \
+            mesa \
+            libpipewire \
+            libzip \
+            pugixml
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Hygiene check (no hardcoded user home paths)
+        run: |
+          if grep -RInE '/home/[a-zA-Z0-9_-]+' \
+            --exclude-dir=.git \
+            --exclude=ci.yml \
+            .; then
+            echo "Hardcoded user home directory path detected!"
+            exit 1
+          fi
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build all targets
+        run: |
+          cmake --build build -j"$(nproc)"
+
+      - name: Run CTest suite
+        env:
+          NOVA_BENCHMARK_RUN: "1"
+          XDG_STATE_HOME: /tmp/nova-riff-ci-state
+        run: |
+          ctest --test-dir build --output-on-failure -V
+
+  clap-plugin-ubuntu:
+    name: Standalone CLAP Plugin & State Parity (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build NOVARiff.clap & test_clap_plugin
+        run: |
+          mkdir -p build-clap
+          g++ -std=c++20 -O3 -Wall -Wextra -Werror -fPIC \
+            -fvisibility=hidden -fvisibility-inlines-hidden -shared \
+            -Iinclude -Ithird_party/clap/include \
+            src/plugin/clap_entry.cpp \
+            -o build-clap/NOVARiff.clap \
+            -pthread -lrt -ldl
+          g++ -std=c++20 -O3 -Wall -Wextra -Werror \
+            -Iinclude -Ithird_party/clap/include \
+            -DNOVA_RIFF_BUILT_CLAP_PATH="\"${PWD}/build-clap/NOVARiff.clap\"" \
+            tests/test_clap_plugin.cpp \
+            -o build-clap/test_clap_plugin \
+            -pthread -lrt -ldl
+
+      - name: Execute test_clap_plugin
+        run: |
+          ./build-clap/test_clap_plugin

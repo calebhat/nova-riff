@@ -1,0 +1,8 @@
+Package {
+    name: "nova_riff_brain"
+    version: "0.1.0"
+    entry: "nova_riff_brain.main"
+    caps: [.Stdio, .Env, .Clock]
+    test_caps: [.Stdio, .Env, .Clock]
+    ffi: Ffi { symbols: ["nova_riff_*"] }
+}

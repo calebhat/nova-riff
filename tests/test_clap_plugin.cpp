@@ -1,0 +1,678 @@
+/*
+ * MIT License
+ *
+ * Copyright (c) 2026 Caleb Hattingh
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+#include "nova_riff_clap.h"
+
+#include <clap/clap.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace {
+
+using nova_riff::NovaRiffShm;
+using nova_riff::bitsToFloat;
+using nova_riff::kFlagHasChart;
+using nova_riff::kFlagIsLooping;
+using nova_riff::kFlagIsPlaying;
+using nova_riff::kFlagTapActive;
+using nova_riff::kNovaRiffMagic;
+using nova_riff::kNovaRiffMaxChartBytes;
+using nova_riff::kNovaRiffRingMask;
+using nova_riff::kNovaRiffVersion;
+
+#define REQUIRE_TRUE(cond, msg)                                                           \
+  do {                                                                                    \
+    if (!(cond)) {                                                                        \
+      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " (" << #cond << ") — "    \
+                << (msg) << std::endl;                                                    \
+      std::exit(1);                                                                       \
+    }                                                                                     \
+  } while (0)
+
+struct MockHostContext {
+  clap_host_t host{};
+  clap_host_state_t host_state{};
+  clap_host_gui_t host_gui{};
+  std::atomic<int> request_callback_count{0};
+  std::atomic<int> mark_dirty_count{0};
+  std::atomic<int> request_restart_count{0};
+  std::atomic<int> request_process_count{0};
+
+  static MockHostContext* fromHost(const clap_host_t* h) noexcept {
+    return h ? static_cast<MockHostContext*>(h->host_data) : nullptr;
+  }
+
+  static const void* CLAP_ABI getExtension(const clap_host_t* h, const char* ext_id) {
+    auto* ctx = fromHost(h);
+    if (!ctx || !ext_id) return nullptr;
+    if (std::strcmp(ext_id, CLAP_EXT_STATE) == 0) return &ctx->host_state;
+    if (std::strcmp(ext_id, CLAP_EXT_GUI) == 0) return &ctx->host_gui;
+    return nullptr;
+  }
+
+  static void CLAP_ABI requestRestart(const clap_host_t* h) {
+    if (auto* ctx = fromHost(h)) ctx->request_restart_count.fetch_add(1);
+  }
+
+  static void CLAP_ABI requestProcess(const clap_host_t* h) {
+    if (auto* ctx = fromHost(h)) ctx->request_process_count.fetch_add(1);
+  }
+
+  static void CLAP_ABI requestCallback(const clap_host_t* h) {
+    if (auto* ctx = fromHost(h)) ctx->request_callback_count.fetch_add(1);
+  }
+
+  static void CLAP_ABI markDirty(const clap_host_t* h) {
+    if (auto* ctx = fromHost(h)) ctx->mark_dirty_count.fetch_add(1);
+  }
+
+  static void CLAP_ABI guiResizeHintsChanged(const clap_host_t*) {}
+  static bool CLAP_ABI guiRequestResize(const clap_host_t*, uint32_t, uint32_t) { return true; }
+  static bool CLAP_ABI guiRequestShow(const clap_host_t*) { return true; }
+  static bool CLAP_ABI guiRequestHide(const clap_host_t*) { return true; }
+  static void CLAP_ABI guiClosed(const clap_host_t*, bool) {}
+
+  MockHostContext() {
+    host.clap_version = CLAP_VERSION;
+    host.host_data = this;
+    host.name = "NOVA Riff CLAP Verifier Host";
+    host.vendor = "NOVA Open Studio";
+    host.url = "https://github.com/calebhat/nova-riff";
+    host.version = "1.0.0";
+    host.get_extension = getExtension;
+    host.request_restart = requestRestart;
+    host.request_process = requestProcess;
+    host.request_callback = requestCallback;
+
+    host_state.mark_dirty = markDirty;
+
+    host_gui.resize_hints_changed = guiResizeHintsChanged;
+    host_gui.request_resize = guiRequestResize;
+    host_gui.request_show = guiRequestShow;
+    host_gui.request_hide = guiRequestHide;
+    host_gui.closed = guiClosed;
+  }
+};
+
+struct ChunkedMemoryStream {
+  std::vector<uint8_t> buffer;
+  size_t read_pos = 0;
+  size_t max_write_chunk = 17;
+  size_t max_read_chunk = 13;
+
+  static int64_t CLAP_ABI writeCb(const clap_ostream_t* stream,
+                                  const void* src,
+                                  uint64_t size) {
+    auto* self = static_cast<ChunkedMemoryStream*>(stream->ctx);
+    const size_t n = std::min<size_t>(static_cast<size_t>(size), self->max_write_chunk);
+    const auto* bytes = static_cast<const uint8_t*>(src);
+    self->buffer.insert(self->buffer.end(), bytes, bytes + n);
+    return static_cast<int64_t>(n);
+  }
+
+  static int64_t CLAP_ABI readCb(const clap_istream_t* stream, void* dst, uint64_t size) {
+    auto* self = static_cast<ChunkedMemoryStream*>(stream->ctx);
+    if (self->read_pos >= self->buffer.size()) {
+      return 0;
+    }
+    const size_t avail = self->buffer.size() - self->read_pos;
+    const size_t n =
+        std::min<size_t>({avail, static_cast<size_t>(size), self->max_read_chunk});
+    std::memcpy(dst, self->buffer.data() + self->read_pos, n);
+    self->read_pos += n;
+    return static_cast<int64_t>(n);
+  }
+};
+
+std::string sendIpcCommand(const std::string& sock_path, const std::string& json_cmd) {
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  REQUIRE_TRUE(fd >= 0, "socket(AF_UNIX) failed");
+
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  REQUIRE_TRUE(sock_path.size() < sizeof(addr.sun_path), "socket path too long");
+  std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+
+  REQUIRE_TRUE(::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0,
+               "connect() to plugin AF_UNIX IPC socket failed: " + sock_path);
+
+  std::string payload = json_cmd;
+  if (payload.empty() || payload.back() != '\n') {
+    payload.push_back('\n');
+  }
+
+  const char* ptr = payload.data();
+  size_t rem = payload.size();
+  while (rem > 0) {
+    const ssize_t w = ::send(fd, ptr, rem, MSG_NOSIGNAL);
+    REQUIRE_TRUE(w > 0, "send() to IPC socket failed");
+    ptr += static_cast<size_t>(w);
+    rem -= static_cast<size_t>(w);
+  }
+
+  std::string resp;
+  char buf[4096];
+  while (resp.find('\n') == std::string::npos) {
+    const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
+    if (r <= 0) break;
+    resp.append(buf, static_cast<size_t>(r));
+  }
+  ::close(fd);
+  if (!resp.empty() && resp.back() == '\n') {
+    resp.pop_back();
+  }
+  return resp;
+}
+
+std::string locateClapBinary(int argc, char** argv) {
+  if (const char* env_p = std::getenv("NOVA_RIFF_CLAP_PATH"); env_p && env_p[0] != '\0') {
+    if (std::filesystem::exists(env_p)) return env_p;
+  }
+  if (argc > 1 && argv[1] && std::filesystem::exists(argv[1])) {
+    return argv[1];
+  }
+#ifdef NOVA_RIFF_BUILT_CLAP_PATH
+  if (std::filesystem::exists(NOVA_RIFF_BUILT_CLAP_PATH)) {
+    return NOVA_RIFF_BUILT_CLAP_PATH;
+  }
+#endif
+  std::error_code ec;
+  const auto exe_path = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (!ec) {
+    const auto sibling = exe_path.parent_path() / "NOVARiff.clap";
+    if (std::filesystem::exists(sibling)) return sibling.string();
+  }
+  if (std::filesystem::exists("./NOVARiff.clap")) {
+    return std::filesystem::canonical("./NOVARiff.clap").string();
+  }
+  if (std::filesystem::exists("./build/NOVARiff.clap")) {
+    return std::filesystem::canonical("./build/NOVARiff.clap").string();
+  }
+  if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+    const auto user_clap = std::filesystem::path(home) / ".clap" / "NOVARiff.clap";
+    if (std::filesystem::exists(user_clap)) return user_clap.string();
+  }
+  return {};
+}
+
+NovaRiffShm* openShmReadWrite(const char* shm_name) {
+  const int fd = ::shm_open(shm_name, O_CREAT | O_RDWR, 0666);
+  REQUIRE_TRUE(fd >= 0, "shm_open failed for " + std::string(shm_name));
+  struct stat st {};
+  REQUIRE_TRUE(::fstat(fd, &st) == 0, "fstat on SHM fd failed");
+  if (static_cast<size_t>(st.st_size) < sizeof(NovaRiffShm)) {
+    REQUIRE_TRUE(::ftruncate(fd, static_cast<off_t>(sizeof(NovaRiffShm))) == 0,
+                 "ftruncate on SHM fd failed");
+  }
+  void* ptr = ::mmap(nullptr, sizeof(NovaRiffShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  ::close(fd);
+  REQUIRE_TRUE(ptr != MAP_FAILED && ptr != nullptr, "mmap failed on SHM");
+  return static_cast<NovaRiffShm*>(ptr);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  // 0. Frozen Contract 1 static/runtime layout verification
+  REQUIRE_TRUE(sizeof(NovaRiffShm) == 1311104u, "sizeof(NovaRiffShm) must be 1311104");
+  REQUIRE_TRUE(offsetof(NovaRiffShm, magic) == 0u, "offsetof magic");
+  REQUIRE_TRUE(offsetof(NovaRiffShm, flags) == 64u, "offsetof flags");
+  REQUIRE_TRUE(offsetof(NovaRiffShm, chart_seq) == 128u, "offsetof chart_seq");
+  REQUIRE_TRUE(offsetof(NovaRiffShm, ipc_sock_path) == 144u, "offsetof ipc_sock_path");
+  REQUIRE_TRUE(offsetof(NovaRiffShm, track_name) == 256u, "offsetof track_name");
+  REQUIRE_TRUE(offsetof(NovaRiffShm, di_ring) == 384u, "offsetof di_ring");
+  REQUIRE_TRUE(offsetof(NovaRiffShm, chart_json) == 1048960u, "offsetof chart_json");
+
+  const std::string clap_path = locateClapBinary(argc, argv);
+  REQUIRE_TRUE(!clap_path.empty(), "Could not locate built NOVARiff.clap binary");
+  std::cout << "[INFO] Loading CLAP binary: " << clap_path << std::endl;
+
+  void* dso = ::dlopen(clap_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!dso) {
+    std::cerr << "[FAIL] dlopen error: " << ::dlerror() << std::endl;
+    return 1;
+  }
+
+  const auto* entry =
+      reinterpret_cast<const clap_plugin_entry_t*>(::dlsym(dso, "clap_entry"));
+  REQUIRE_TRUE(entry != nullptr, "dlsym(clap_entry) returned null");
+  REQUIRE_TRUE(clap_version_is_compatible(entry->clap_version), "incompatible CLAP version");
+  REQUIRE_TRUE(entry->init(clap_path.c_str()), "clap_entry.init failed");
+
+  const auto* factory = static_cast<const clap_plugin_factory_t*>(
+      entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
+  REQUIRE_TRUE(factory != nullptr, "CLAP_PLUGIN_FACTORY_ID not returned");
+  REQUIRE_TRUE(factory->get_plugin_count(factory) == 1u, "plugin count must be 1");
+
+  const clap_plugin_descriptor_t* desc = factory->get_plugin_descriptor(factory, 0);
+  REQUIRE_TRUE(desc != nullptr, "plugin descriptor is null");
+  REQUIRE_TRUE(std::strcmp(desc->id, "io.github.calebhat.nova-riff") == 0, "wrong plugin id");
+  REQUIRE_TRUE(std::strcmp(desc->name, "NOVA Riff") == 0, "wrong plugin name");
+  REQUIRE_TRUE(std::strcmp(desc->vendor, "NOVA Open Studio") == 0, "wrong plugin vendor");
+  REQUIRE_TRUE(desc->features != nullptr && desc->features[0] != nullptr &&
+                   std::strcmp(desc->features[0], "audio-effect") == 0 &&
+                   std::strcmp(desc->features[1], "utility") == 0 &&
+                   std::strcmp(desc->features[2], "analyzer") == 0 &&
+                   desc->features[3] == nullptr,
+               "unexpected plugin features array");
+
+  const char* shm_name = std::getenv("NOVA_RIFF_SHM_NAME");
+  if (!shm_name || shm_name[0] != '/') {
+    shm_name = "/nova-riff-sync";
+  }
+
+  MockHostContext host_ctx;
+  const clap_plugin_t* plugin =
+      factory->create_plugin(factory, &host_ctx.host, "io.github.calebhat.nova-riff");
+  REQUIRE_TRUE(plugin != nullptr, "create_plugin returned null");
+  REQUIRE_TRUE(plugin->init(plugin), "plugin->init failed");
+
+  // Check extensions: latency == 0, audio-ports, audio-ports-config, state, gui
+  const auto* ext_latency =
+      static_cast<const clap_plugin_latency_t*>(plugin->get_extension(plugin, CLAP_EXT_LATENCY));
+  REQUIRE_TRUE(ext_latency != nullptr && ext_latency->get(plugin) == 0u,
+               "CLAP latency must be exactly 0 samples");
+
+  const auto* ext_ports = static_cast<const clap_plugin_audio_ports_t*>(
+      plugin->get_extension(plugin, CLAP_EXT_AUDIO_PORTS));
+  const auto* ext_ports_cfg = static_cast<const clap_plugin_audio_ports_config_t*>(
+      plugin->get_extension(plugin, CLAP_EXT_AUDIO_PORTS_CONFIG));
+  const auto* ext_state =
+      static_cast<const clap_plugin_state_t*>(plugin->get_extension(plugin, CLAP_EXT_STATE));
+  const auto* ext_gui =
+      static_cast<const clap_plugin_gui_t*>(plugin->get_extension(plugin, CLAP_EXT_GUI));
+
+  REQUIRE_TRUE(ext_ports != nullptr && ext_ports_cfg != nullptr && ext_state != nullptr &&
+                   ext_gui != nullptr,
+               "missing required CLAP extensions");
+
+  clap_audio_port_info_t port_in{};
+  clap_audio_port_info_t port_out{};
+  REQUIRE_TRUE(ext_ports->count(plugin, true) == 1u && ext_ports->count(plugin, false) == 1u,
+               "expected 1 main input and 1 main output port");
+  REQUIRE_TRUE(ext_ports->get(plugin, 0, true, &port_in) &&
+                   ext_ports->get(plugin, 0, false, &port_out),
+               "audio_ports->get failed");
+  REQUIRE_TRUE(port_in.channel_count == 2u && port_out.channel_count == 2u,
+               "default port config should be 2ch stereo");
+
+  NovaRiffShm* shm = openShmReadWrite(shm_name);
+  REQUIRE_TRUE(shm->magic.load(std::memory_order_acquire) == kNovaRiffMagic, "SHM magic mismatch");
+  REQUIRE_TRUE(shm->version.load(std::memory_order_acquire) == kNovaRiffVersion,
+               "SHM version mismatch");
+
+  // -------------------------------------------------------------------------
+  // Test 1 & 2: Exact 0.0 dry pass-through diff (Stereo & Mono) +
+  //             clap_event_transport_t -> /dev/shm/nova-riff-sync parity
+  // -------------------------------------------------------------------------
+  REQUIRE_TRUE(plugin->activate(plugin, 48000.0, 1, 512), "activate stereo failed");
+  REQUIRE_TRUE(plugin->start_processing(plugin), "start_processing stereo failed");
+
+  constexpr uint32_t kStereoFrames = 512;
+  std::vector<float> in_l(kStereoFrames);
+  std::vector<float> in_r(kStereoFrames);
+  std::vector<float> out_l(kStereoFrames, -99.0f);
+  std::vector<float> out_r(kStereoFrames, -99.0f);
+
+  float expected_peak = 0.0f;
+  for (uint32_t i = 0; i < kStereoFrames; ++i) {
+    const float t = static_cast<float>(i) / 48000.0f;
+    in_l[i] = 0.65f * std::sin(2.0f * 3.14159265f * 82.4069f * t) +
+              0.22f * std::sin(2.0f * 3.14159265f * 164.8138f * t);
+    in_r[i] = -0.48f * std::cos(2.0f * 3.14159265f * 110.0f * t) +
+              0.15f * std::sin(2.0f * 3.14159265f * 330.0f * t);
+    expected_peak = std::max(expected_peak, std::fabs(in_l[i]));
+  }
+
+  float* in_ptrs[2] = {in_l.data(), in_r.data()};
+  float* out_ptrs[2] = {out_l.data(), out_r.data()};
+
+  clap_audio_buffer_t in_buf{};
+  in_buf.data32 = in_ptrs;
+  in_buf.channel_count = 2;
+
+  clap_audio_buffer_t out_buf{};
+  out_buf.data32 = out_ptrs;
+  out_buf.channel_count = 2;
+
+  clap_event_transport_t transport{};
+  transport.header.size = sizeof(clap_event_transport_t);
+  transport.header.time = 0;
+  transport.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+  transport.header.type = CLAP_EVENT_TRANSPORT;
+  transport.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE |
+                    CLAP_TRANSPORT_IS_PLAYING | CLAP_TRANSPORT_IS_LOOP_ACTIVE;
+  transport.song_pos_beats =
+      static_cast<clap_beattime>(std::llround(32.5 * static_cast<double>(CLAP_BEATTIME_FACTOR)));
+  transport.tempo = 134.0;
+  transport.loop_start_beats =
+      static_cast<clap_beattime>(std::llround(32.0 * static_cast<double>(CLAP_BEATTIME_FACTOR)));
+  transport.loop_end_beats =
+      static_cast<clap_beattime>(std::llround(48.0 * static_cast<double>(CLAP_BEATTIME_FACTOR)));
+
+  const uint64_t prev_write_count = shm->write_count.load(std::memory_order_acquire);
+
+  clap_process_t proc{};
+  proc.steady_time = 96000;
+  proc.frames_count = kStereoFrames;
+  proc.transport = &transport;
+  proc.audio_inputs = &in_buf;
+  proc.audio_outputs = &out_buf;
+  proc.audio_inputs_count = 1;
+  proc.audio_outputs_count = 1;
+
+  REQUIRE_TRUE(plugin->process(plugin, &proc) == CLAP_PROCESS_CONTINUE,
+               "process() stereo failed");
+
+  float max_stereo_diff = 0.0f;
+  for (uint32_t i = 0; i < kStereoFrames; ++i) {
+    max_stereo_diff = std::max(max_stereo_diff, std::fabs(out_l[i] - in_l[i]));
+    max_stereo_diff = std::max(max_stereo_diff, std::fabs(out_r[i] - in_r[i]));
+  }
+  REQUIRE_TRUE(max_stereo_diff == 0.0f, "stereo dry pass-through diff must be exact 0.0f");
+  REQUIRE_TRUE(std::memcmp(out_l.data(), in_l.data(), kStereoFrames * sizeof(float)) == 0 &&
+                   std::memcmp(out_r.data(), in_r.data(), kStereoFrames * sizeof(float)) == 0,
+               "stereo pass-through must be bit-identical");
+
+  // Verify SHM transport seqlock + sample-exact DI ringbuffer parity
+  const uint64_t s1 = shm->seq.load(std::memory_order_acquire);
+  REQUIRE_TRUE((s1 & 1ULL) == 0ULL && s1 >= 2ULL, "SHM seq must be even after process()");
+  REQUIRE_TRUE(std::abs(shm->ppq_position - 32.5) < 1e-9, "SHM ppq_position mismatch");
+  REQUIRE_TRUE(std::abs(shm->bpm - 134.0) < 1e-9, "SHM bpm mismatch");
+  REQUIRE_TRUE(std::abs(shm->ppq_loop_start - 32.0) < 1e-9, "SHM ppq_loop_start mismatch");
+  REQUIRE_TRUE(std::abs(shm->ppq_loop_end - 48.0) < 1e-9, "SHM ppq_loop_end mismatch");
+  REQUIRE_TRUE(shm->host_sample_pos == 96000, "SHM host_sample_pos mismatch");
+  REQUIRE_TRUE(shm->updated_monotonic_ns > 0, "SHM updated_monotonic_ns not stamped");
+
+  const uint32_t shm_flags = shm->flags.load(std::memory_order_acquire);
+  REQUIRE_TRUE((shm_flags & kFlagIsPlaying) != 0u, "SHM kFlagIsPlaying missing");
+  REQUIRE_TRUE((shm_flags & kFlagIsLooping) != 0u, "SHM kFlagIsLooping missing");
+  REQUIRE_TRUE((shm_flags & kFlagTapActive) != 0u, "SHM kFlagTapActive missing");
+  REQUIRE_TRUE(shm->sample_rate.load() == 48000u, "SHM sample_rate mismatch");
+  REQUIRE_TRUE(shm->block_size.load() == kStereoFrames, "SHM block_size mismatch");
+
+  const uint64_t post_write_count = shm->write_count.load(std::memory_order_acquire);
+  REQUIRE_TRUE(post_write_count == prev_write_count + kStereoFrames,
+               "SHM write_count increment mismatch");
+
+  float max_ring_diff = 0.0f;
+  for (uint32_t i = 0; i < kStereoFrames; ++i) {
+    const float ring_sample = shm->di_ring[(prev_write_count + i) & kNovaRiffRingMask];
+    max_ring_diff = std::max(max_ring_diff, std::fabs(ring_sample - in_l[i]));
+  }
+  REQUIRE_TRUE(max_ring_diff == 0.0f, "SHM di_ring channel-0 parity diff must be exact 0.0f");
+  REQUIRE_TRUE(std::fabs(bitsToFloat(shm->input_peak_bits.load()) - expected_peak) == 0.0f,
+               "SHM input_peak_bits mismatch");
+
+  plugin->stop_processing(plugin);
+  plugin->deactivate(plugin);
+
+  // Switch to Mono (1ch) port config & verify exact 0.0 mono pass-through + DI ring capture
+  REQUIRE_TRUE(ext_ports_cfg->select(plugin, 1), "select Mono port config failed");
+  REQUIRE_TRUE(ext_ports->get(plugin, 0, true, &port_in) && port_in.channel_count == 1u,
+               "Mono port channel_count must be 1");
+
+  REQUIRE_TRUE(plugin->activate(plugin, 48000.0, 1, 256), "activate mono failed");
+  REQUIRE_TRUE(plugin->start_processing(plugin), "start_processing mono failed");
+
+  constexpr uint32_t kMonoFrames = 256;
+  std::vector<float> mono_in(kMonoFrames);
+  std::vector<float> mono_out(kMonoFrames, 42.0f);
+  for (uint32_t i = 0; i < kMonoFrames; ++i) {
+    const float t = static_cast<float>(i) / 48000.0f;
+    mono_in[i] = 0.78f * std::sin(2.0f * 3.14159265f * 41.2034f * t);
+  }
+  float* mono_in_ptrs[1] = {mono_in.data()};
+  float* mono_out_ptrs[1] = {mono_out.data()};
+
+  in_buf.data32 = mono_in_ptrs;
+  in_buf.channel_count = 1;
+  out_buf.data32 = mono_out_ptrs;
+  out_buf.channel_count = 1;
+
+  transport.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE; // stopped
+  transport.song_pos_beats =
+      static_cast<clap_beattime>(std::llround(16.0 * static_cast<double>(CLAP_BEATTIME_FACTOR)));
+  transport.tempo = 118.5;
+
+  const uint64_t mono_prev_w = shm->write_count.load(std::memory_order_acquire);
+  proc.steady_time = 192000;
+  proc.frames_count = kMonoFrames;
+
+  REQUIRE_TRUE(plugin->process(plugin, &proc) == CLAP_PROCESS_CONTINUE, "process() mono failed");
+  float max_mono_diff = 0.0f;
+  for (uint32_t i = 0; i < kMonoFrames; ++i) {
+    max_mono_diff = std::max(max_mono_diff, std::fabs(mono_out[i] - mono_in[i]));
+    max_mono_diff = std::max(
+        max_mono_diff,
+        std::fabs(shm->di_ring[(mono_prev_w + i) & kNovaRiffRingMask] - mono_in[i]));
+  }
+  REQUIRE_TRUE(max_mono_diff == 0.0f, "mono dry pass-through & ring diff must be exact 0.0f");
+  REQUIRE_TRUE(std::memcmp(mono_out.data(), mono_in.data(), kMonoFrames * sizeof(float)) == 0,
+               "mono pass-through must be bit-identical");
+  REQUIRE_TRUE((shm->flags.load(std::memory_order_acquire) & kFlagIsPlaying) == 0u,
+               "kFlagIsPlaying should clear when transport stops");
+  REQUIRE_TRUE(std::abs(shm->bpm - 118.5) < 1e-9, "mono SHM bpm update mismatch");
+
+  plugin->stop_processing(plugin);
+  plugin->deactivate(plugin);
+
+  // -------------------------------------------------------------------------
+  // Test 3: Off-RT AF_UNIX IPC (ping, get_info, set_track_meta, set_riff_chart,
+  //         get_riff_chart) + host->request_callback -> host_state->mark_dirty
+  // -------------------------------------------------------------------------
+  const std::string sock_path_1(shm->ipc_sock_path);
+  REQUIRE_TRUE(sock_path_1.rfind("/tmp/novariff-clap-", 0) == 0,
+               "SHM ipc_sock_path missing /tmp/novariff-clap- prefix");
+  REQUIRE_TRUE(std::filesystem::exists(sock_path_1), "IPC socket file missing on disk");
+
+  const std::string ping_resp = sendIpcCommand(sock_path_1, "{\"cmd\":\"ping\"}");
+  REQUIRE_TRUE(ping_resp.find("\"ok\":true") != std::string::npos, "ping failed: " + ping_resp);
+
+  const std::string meta_resp =
+      sendIpcCommand(sock_path_1, "{\"cmd\":\"set_track_meta\",\"track_name\":\"Live Guitar\"}");
+  REQUIRE_TRUE(meta_resp.find("\"ok\":true") != std::string::npos, "set_track_meta failed");
+  REQUIRE_TRUE(std::strcmp(shm->track_name, "Live Guitar") == 0,
+               "SHM track_name did not update to Live Guitar");
+
+  const std::string info_before = sendIpcCommand(sock_path_1, "{\"cmd\":\"get_info\"}");
+  REQUIRE_TRUE(info_before.find("\"plugin_format\":\"clap\"") != std::string::npos &&
+                   info_before.find("\"plugin_id\":\"io.github.calebhat.nova-riff\"") !=
+                       std::string::npos &&
+                   info_before.find("\"has_riff_chart\":false") != std::string::npos &&
+                   info_before.find("\"track_name\":\"Live Guitar\"") != std::string::npos,
+               "get_info before chart unexpected: " + info_before);
+
+  const std::string sample_chart =
+      "{\"schema\":\"nova.riff.chart.v1\",\"title\":\"Open Riff Demo\",\"instrument\":\"guitar\","
+      "\"strings\":6,\"tuning\":[40,45,50,55,59,64],\"bpm\":134.0,\"beats_per_bar\":4,"
+      "\"key\":\"F\",\"difficulty\":4,\"speed_pct\":100,\"start_beat\":32.0,\"end_beat\":48.0,"
+      "\"bar_mastery\":{\"9\":{\"score_pct\":98.5,\"locked\":true}},"
+      "\"events\":[{\"id\":0,\"beat\":32.0,\"dur\":1.0,\"is_chord\":true,\"chord_name\":\"F5\","
+      "\"frets\":[1,3,3,-1,-1,-1],\"fingers\":[1,3,4,0,0,0],\"pitches\":[41,48,53],"
+      "\"tech\":\"palm_mute\",\"bend_cents\":0,\"slide_to_fret\":-1}]}";
+
+  REQUIRE_TRUE(host_ctx.request_callback_count.load() == 0 &&
+                   host_ctx.mark_dirty_count.load() == 0,
+               "host callback counts should start at 0");
+
+  const std::string set_resp = sendIpcCommand(
+      sock_path_1, "{\"cmd\":\"set_riff_chart\",\"chart\":" + sample_chart + "}");
+  REQUIRE_TRUE(set_resp.find("\"ok\":true") != std::string::npos &&
+                   set_resp.find("\"has_chart\":true") != std::string::npos,
+               "set_riff_chart failed: " + set_resp);
+
+  // Verify host->request_callback was triggered and on_main_thread invokes host_state->mark_dirty
+  REQUIRE_TRUE(host_ctx.request_callback_count.load() == 1,
+               "set_riff_chart must call host->request_callback(host)");
+  REQUIRE_TRUE(host_ctx.mark_dirty_count.load() == 0,
+               "mark_dirty must wait for main-thread callback");
+  plugin->on_main_thread(plugin);
+  REQUIRE_TRUE(host_ctx.mark_dirty_count.load() == 1,
+               "on_main_thread must call host_state->mark_dirty(host)");
+
+  // Verify oversize chart (>= 262144 bytes) is rejected without corrupting existing chart
+  const std::string huge_str(kNovaRiffMaxChartBytes + 64, 'x');
+  const std::string huge_resp =
+      sendIpcCommand(sock_path_1, "{\"cmd\":\"set_riff_chart\",\"chart\":\"" + huge_str + "\"}");
+  REQUIRE_TRUE(huge_resp.find("\"ok\":false") != std::string::npos,
+               "oversize chart must be rejected");
+
+  const std::string get_resp_1 = sendIpcCommand(sock_path_1, "{\"cmd\":\"get_riff_chart\"}");
+  REQUIRE_TRUE(get_resp_1.find("\"ok\":true") != std::string::npos &&
+                   get_resp_1.find("\"has_chart\":true") != std::string::npos &&
+                   get_resp_1.find(sample_chart) != std::string::npos,
+               "get_riff_chart mismatch after set_riff_chart");
+
+  REQUIRE_TRUE((shm->flags.load(std::memory_order_acquire) & kFlagHasChart) != 0u,
+               "SHM kFlagHasChart missing after set_riff_chart");
+  REQUIRE_TRUE(shm->chart_len.load(std::memory_order_acquire) == sample_chart.size(),
+               "SHM chart_len mismatch after set_riff_chart");
+  REQUIRE_TRUE(std::string_view(shm->chart_json, sample_chart.size()) == sample_chart,
+               "SHM chart_json mismatch after set_riff_chart");
+
+  // -------------------------------------------------------------------------
+  // Test 4: Full clap_plugin_state_t::save -> destroy -> scrub SHM ->
+  //         fresh create/init/load -> get_riff_chart & SHM byte-for-byte parity
+  // -------------------------------------------------------------------------
+  ChunkedMemoryStream mem_stream;
+  clap_ostream_t ostream{};
+  ostream.ctx = &mem_stream;
+  ostream.write = ChunkedMemoryStream::writeCb;
+
+  REQUIRE_TRUE(ext_state->save(plugin, &ostream), "clap_plugin_state_t::save failed");
+  REQUIRE_TRUE(mem_stream.buffer.size() == 9u + sample_chart.size(),
+               "saved CLAP state size must be 9-byte NVRC header + UTF-8 JSON bytes");
+  REQUIRE_TRUE(std::memcmp(mem_stream.buffer.data(), "NVRC", 4) == 0 &&
+                   mem_stream.buffer[4] == 1u,
+               "saved CLAP state magic/version mismatch");
+  const uint32_t saved_len = static_cast<uint32_t>(mem_stream.buffer[5]) |
+                             (static_cast<uint32_t>(mem_stream.buffer[6]) << 8) |
+                             (static_cast<uint32_t>(mem_stream.buffer[7]) << 16) |
+                             (static_cast<uint32_t>(mem_stream.buffer[8]) << 24);
+  REQUIRE_TRUE(saved_len == sample_chart.size(), "saved little-endian byte_len mismatch");
+  REQUIRE_TRUE(
+      std::memcmp(mem_stream.buffer.data() + 9, sample_chart.data(), sample_chart.size()) == 0,
+      "saved CLAP state payload mismatch");
+
+  // Destroy instance 1 & verify its socket is cleaned up
+  plugin->destroy(plugin);
+  plugin = nullptr;
+  REQUIRE_TRUE(!std::filesystem::exists(sock_path_1),
+               "destroy() must unlink AF_UNIX IPC socket");
+
+  // Wipe SHM chart fields completely to prove state->load() re-hydrates SHM on project open
+  const uint64_t seq_before_reload = shm->chart_seq.load(std::memory_order_acquire);
+  std::memset(shm->chart_json, 0, 512);
+  shm->chart_len.store(0u, std::memory_order_release);
+  shm->flags.fetch_and(~kFlagHasChart, std::memory_order_release);
+
+  MockHostContext host_ctx_2;
+  const clap_plugin_t* plugin2 =
+      factory->create_plugin(factory, &host_ctx_2.host, "io.github.calebhat.nova-riff");
+  REQUIRE_TRUE(plugin2 != nullptr && plugin2->init(plugin2), "fresh plugin2 create/init failed");
+
+  const auto* ext_state_2 =
+      static_cast<const clap_plugin_state_t*>(plugin2->get_extension(plugin2, CLAP_EXT_STATE));
+  REQUIRE_TRUE(ext_state_2 != nullptr, "plugin2 state extension missing");
+
+  clap_istream_t istream{};
+  istream.ctx = &mem_stream;
+  istream.read = ChunkedMemoryStream::readCb;
+
+  REQUIRE_TRUE(ext_state_2->load(plugin2, &istream), "clap_plugin_state_t::load failed");
+
+  // Immediately verify SHM chart_json + flags + chart_seq + ipc_sock_path hydration!
+  const uint64_t seq_after_reload = shm->chart_seq.load(std::memory_order_acquire);
+  REQUIRE_TRUE((seq_after_reload & 1ULL) == 0ULL && seq_after_reload > seq_before_reload,
+               "SHM chart_seq seqlock did not advance cleanly on state->load()");
+  REQUIRE_TRUE((shm->flags.load(std::memory_order_acquire) & kFlagHasChart) != 0u,
+               "SHM kFlagHasChart not restored on state->load()");
+  REQUIRE_TRUE(shm->chart_len.load(std::memory_order_acquire) == sample_chart.size(),
+               "SHM chart_len not restored on state->load()");
+  REQUIRE_TRUE(std::memcmp(shm->chart_json, sample_chart.data(), sample_chart.size()) == 0 &&
+                   shm->chart_json[sample_chart.size()] == '\0',
+               "SHM chart_json byte-for-byte persistence failed on state->load()");
+
+  const std::string sock_path_2(shm->ipc_sock_path);
+  REQUIRE_TRUE(!sock_path_2.empty() && sock_path_2 != sock_path_1 &&
+                   std::filesystem::exists(sock_path_2),
+               "plugin2 did not publish its fresh ipc_sock_path to SHM");
+
+  const std::string get_resp_2 = sendIpcCommand(sock_path_2, "{\"cmd\":\"get_riff_chart\"}");
+  REQUIRE_TRUE(get_resp_2.find("\"ok\":true") != std::string::npos &&
+                   get_resp_2.find("\"has_chart\":true") != std::string::npos &&
+                   get_resp_2.find(sample_chart) != std::string::npos,
+               "plugin2 get_riff_chart did not match restored state");
+
+  // -------------------------------------------------------------------------
+  // Test 5: Optional floating clap_plugin_gui_t launcher (NOVA_RIFF_APP_BIN)
+  // -------------------------------------------------------------------------
+  const auto* ext_gui_2 =
+      static_cast<const clap_plugin_gui_t*>(plugin2->get_extension(plugin2, CLAP_EXT_GUI));
+  const char* pref_api = nullptr;
+  bool pref_floating = false;
+  REQUIRE_TRUE(ext_gui_2->get_preferred_api(plugin2, &pref_api, &pref_floating),
+               "get_preferred_api failed");
+  REQUIRE_TRUE(pref_api != nullptr && std::strcmp(pref_api, CLAP_WINDOW_API_X11) == 0 &&
+                   pref_floating,
+               "preferred GUI API must be floating X11");
+  ::setenv("NOVA_RIFF_APP_BIN", "/bin/true", 1);
+  REQUIRE_TRUE(ext_gui_2->create(plugin2, CLAP_WINDOW_API_X11, true), "gui->create failed");
+  REQUIRE_TRUE(ext_gui_2->show(plugin2), "gui->show detached spawn failed");
+  REQUIRE_TRUE(ext_gui_2->hide(plugin2), "gui->hide failed");
+  ext_gui_2->destroy(plugin2);
+
+  plugin2->destroy(plugin2);
+  REQUIRE_TRUE(!std::filesystem::exists(sock_path_2), "plugin2 socket not cleaned up");
+
+  ::munmap(shm, sizeof(NovaRiffShm));
+  entry->deinit();
+  ::dlclose(dso);
+
+  std::cout << "[PASS] test_clap_plugin: 0.0 stereo/mono pass-through, /dev/shm/nova-riff-sync "
+               "seqlock & DI ring parity, AF_UNIX IPC + mark_dirty, and NVRC v1 state round-trip "
+               "all verified!"
+            << std::endl;
+  return 0;
+}

@@ -1,0 +1,907 @@
+/// Shared types, constants, typed effects, zero-alloc math/JSON scanners,
+/// and deterministic JSON writers for `nova_riff_brain` (`nova.riff.chart.v1`).
+namespace nova_riff_brain
+
+pub const RIFF_BRAIN_VERSION: str = "0.1.0"
+pub const CHART_SCHEMA: str = "nova.riff.chart.v1"
+
+pub const MAX_SOURCE_EVENTS: u64 = 256u64
+pub const MAX_SECTIONS: u64 = 32u64
+pub const MAX_MASTERY_BARS: u64 = 64u64
+pub const MAX_HAND_BOXES: u64 = 128u64
+pub const MAX_DP_WINDOW: u64 = 64u64
+pub const MAX_CANDS: u64 = 8u64
+pub const MAX_COMP_PASSES: u64 = 16u64
+pub const MAX_COMP_BARS: u64 = 64u64
+pub const INF_COST: i32 = 1_000_000_000i32
+
+pub const FNV_OFFSET: u64 = 0xcbf29ce484222325u64
+pub const FNV_PRIME: u64 = 0x00000100000001b3u64
+
+pub const GUITAR_STD_TUNING: [i32; 6] = [40i32, 45i32, 50i32, 55i32, 59i32, 64i32]
+pub const GUITAR_DROPD_TUNING: [i32; 6] = [38i32, 45i32, 50i32, 55i32, 59i32, 64i32]
+pub const BASS_STD_TUNING: [i32; 6] = [40i32, 45i32, 50i32, 55i32, 0i32, 0i32]
+pub const BASS_DROPD_TUNING: [i32; 6] = [38i32, 45i32, 50i32, 55i32, 0i32, 0i32]
+
+pub struct RiffArgError {
+    pub message: str
+}
+
+/// Typed byte output sink for CLI and NDJSON responses.
+pub service RiffSink {
+    fn emit(data: [u8]) fails { std.sys.IoError };
+}
+
+pub layer RiffSink.Stdout: RiffSink needs { std.sys.Stdio } {
+    fn emit(data: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(data)?
+    }
+}
+
+pub layer RiffSink.Null: RiffSink {
+    fn emit(_data: [u8]) {}
+}
+
+/// Typed chunk reader for CLI stdin `-` mode.
+pub service RiffReader {
+    fn read_chunk(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+}
+
+pub layer RiffReader.Stdin: RiffReader needs { std.sys.Stdio } {
+    fn read_chunk(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in(mut into)?
+    }
+}
+
+pub layer RiffReader.Empty: RiffReader {
+    fn read_chunk(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        0u64
+    }
+}
+
+/// Typed monotonic nanosecond clock effect.
+pub service RiffClock {
+    fn now_ns() -> u64;
+}
+
+pub layer RiffClock.Live: RiffClock needs { std.sys.Clock } {
+    fn now_ns() -> u64 {
+        std.sys.Clock.now()
+    }
+}
+
+pub layer RiffClock.Fixed: RiffClock {
+    fn now_ns() -> u64 {
+        0u64
+    }
+}
+
+@derive(Copy, Eq)
+pub enum InstrumentKind {
+    Guitar,
+    Bass,
+}
+
+@derive(Copy, Eq)
+pub enum ChordQuality {
+    Major,
+    Minor,
+    Power5,
+    Dom7,
+    Maj7,
+    Min7,
+    Sus2,
+    Sus4,
+    Add9,
+    Min9,
+    Dim,
+    Aug,
+}
+
+@derive(Copy, Eq)
+pub enum TechKind {
+    Normal,
+    PalmMute,
+    HammerOn,
+    PullOff,
+    Slide,
+    Bend,
+    Vibrato,
+    Harmonic,
+}
+
+@derive(Copy, Eq)
+pub struct KeyInfo {
+    pub root_pc: u8
+    pub is_minor: bool
+    pub use_flats: bool
+}
+
+@derive(Copy)
+pub struct SectionSpan {
+    pub name_buf: [u8; 32]
+    pub name_len: u8
+    pub start_beat: f64
+    pub end_beat: f64
+}
+
+@derive(Copy)
+pub struct MasteryEntry {
+    pub bar_num: i32
+    pub score_bp: i32
+    pub locked: bool
+}
+
+@derive(Copy, Eq)
+pub struct HandBox {
+    pub start_beat_x100: i64
+    pub end_beat_x100: i64
+    pub fret: i32
+    pub span: i32
+}
+
+@derive(Copy)
+pub struct SourceEvent {
+    pub beat: f64
+    pub dur: f64
+    pub pitches: [i16; 6]
+    pub bend_cents: i16
+    pub hint_frets: [i8; 6]
+    pub chord_name_buf: [u8; 12]
+    pub pitch_count: u8
+    pub has_chord_target: bool
+    pub chord_root_pc: u8
+    pub chord_quality: ChordQuality
+    pub chord_name_len: u8
+    pub has_hint_frets: bool
+    pub vel: u8
+    pub tech: TechKind
+    pub has_explicit_tech: bool
+    pub slide_to_fret: i8
+}
+
+@derive(Copy)
+pub struct SolvedEvent {
+    pub beat: f64
+    pub dur: f64
+    pub pitches: [i16; 6]
+    pub bend_cents: i16
+    pub chord_name_buf: [u8; 12]
+    pub frets: [i8; 6]
+    pub fingers: [u8; 6]
+    pub is_chord: bool
+    pub chord_name_len: u8
+    pub pitch_count: u8
+    pub hand_pos: i8
+    pub primary_string: i8
+    pub tech: TechKind
+    pub has_explicit_tech: bool
+    pub slide_to_fret: i8
+    pub vel: u8
+}
+
+@derive(Copy)
+pub struct CandGrip {
+    pub frets: [i32; 6]
+    pub hand_pos: i32
+    pub primary_string: i32
+    pub top_midi: i32
+    pub unary_cost: i32
+}
+
+@derive(Copy)
+pub struct CompBarCand {
+    pub pitch_chord: f64
+    pub pocket: f64
+    pub snr: f64
+    pub boundary_continuity: f64
+    pub clipped: bool
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn fnv1a_mix(acc: u64, v: u64) -> u64 {
+    (acc ^ v) * FNV_PRIME
+}
+
+@budget(max_heap_allocs: 0)
+pub fn abs_i32(x: i32) -> i32 {
+    if x < 0i32 { 0i32 - x } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn is_finite_f64(v: f64) -> bool {
+    v == v && (v - v) == 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64
+    requires lo <= hi
+    ensures { r => r >= lo && r <= hi }
+{
+    if !is_finite_f64(v) || v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32
+    requires lo <= hi
+    ensures { r => r >= lo && r <= hi }
+{
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+@budget(max_heap_allocs: 0)
+pub fn round_even_i64(x: f64) -> i64 {
+    if !is_finite_f64(x) {
+        return 0i64
+    }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    if ax >= 9007199254740992.0 {
+        return x.to_i64()
+    }
+    let fl = ax.to_i64()
+    let frac = ax - fl.to_f64()
+    let r = if frac > 0.5 {
+        fl + 1i64
+    } else if frac < 0.5 {
+        fl
+    } else if (fl & 1i64) == 1i64 {
+        fl + 1i64
+    } else {
+        fl
+    }
+    if neg { -r } else { r }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn to_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@budget(max_heap_allocs: 0)
+pub fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@budget(max_heap_allocs: 0)
+pub fn eq_ci(a: [u8], pat_lower: [u8]) -> bool {
+    if a.len() != pat_lower.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if to_lower_byte(a[i]) != pat_lower[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn starts_with_ci(hay: [u8], pos: u64, needle_lower: [u8]) -> bool {
+    if pos + needle_lower.len() > hay.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle_lower.len() {
+        if to_lower_byte(hay[pos + i]) != needle_lower[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn contains_ci(hay: [u8], needle_lower: [u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true
+    }
+    if needle_lower.len() > hay.len() {
+        return false
+    }
+    let limit = hay.len() - needle_lower.len() + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        if starts_with_ci(hay, i, needle_lower) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn trim_bounds(s: [u8]) -> (u64, u64)
+    ensures { r => r.0 <= r.1 && r.1 <= s.len() }
+{
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end && is_space_byte(s[start]) {
+        start += 1u64
+    }
+    while end > start && is_space_byte(s[end - 1u64]) {
+        end -= 1u64
+    }
+    (start, end)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn skip_ws(s: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < s.len() && is_space_byte(s[p]) {
+        p += 1u64
+    }
+    p
+}
+
+/// Skip any single JSON value starting at `pos` (`"..."`, `{...}`, `[...]`, or atom)
+/// and return `(val_start, val_end, next_pos, is_str, ok)`.
+@budget(max_heap_allocs: 0)
+pub fn json_scan_value(s: [u8], pos: u64) -> (u64, u64, u64, bool, bool) {
+    let p = skip_ws(s, pos)
+    if p >= s.len() {
+        return (0u64, 0u64, p, false, false)
+    }
+    let ch = s[p]
+    if ch == '"' {
+        let v_start = p + 1u64
+        p = v_start
+        while p < s.len() && s[p] != '"' {
+            if s[p] == '\\' && p + 1u64 < s.len() {
+                p += 2u64
+            } else {
+                p += 1u64
+            }
+        }
+        if p >= s.len() {
+            return (0u64, 0u64, p, true, false)
+        }
+        let v_end = p
+        return (v_start, v_end, p + 1u64, true, true)
+    }
+    if ch == '[' || ch == '{' {
+        let open = ch
+        let close: u8 = if open == '[' { ']' } else { '}' }
+        let v_start = p
+        let depth: i32 = 1i32
+        p += 1u64
+        let in_str = false
+        while p < s.len() && depth > 0i32 {
+            let c = s[p]
+            if in_str {
+                if c == '\\' && p + 1u64 < s.len() {
+                    p += 1u64
+                } else if c == '"' {
+                    in_str = false
+                }
+            } else {
+                if c == '"' {
+                    in_str = true
+                } else if c == open {
+                    depth += 1i32
+                } else if c == close {
+                    depth -= 1i32
+                }
+            }
+            p += 1u64
+        }
+        if depth != 0i32 {
+            return (0u64, 0u64, p, false, false)
+        }
+        return (v_start, p, p, false, true)
+    }
+    let v_start = p
+    while p < s.len() && s[p] != ',' && s[p] != '}' && s[p] != ']' && !is_space_byte(s[p]) {
+        p += 1u64
+    }
+    if p == v_start {
+        return (0u64, 0u64, p, false, false)
+    }
+    (v_start, p, p, false, true)
+}
+
+/// Find `(found, val_start, val_end, is_str)` for `target_key_lower` in a JSON object slice.
+@budget(max_heap_allocs: 0)
+pub fn json_find_field(s: [u8], target_key_lower: [u8]) -> (bool, u64, u64, bool) {
+    let p = skip_ws(s, 0u64)
+    if p >= s.len() || s[p] != '{' {
+        return (false, 0u64, 0u64, false)
+    }
+    p = skip_ws(s, p + 1u64)
+    while p < s.len() && s[p] != '}' {
+        if s[p] != '"' {
+            return (false, 0u64, 0u64, false)
+        }
+        let ks = json_scan_value(s, p)
+        if !ks.4 {
+            return (false, 0u64, 0u64, false)
+        }
+        let k_start = ks.0
+        let k_end = ks.1
+        p = skip_ws(s, ks.2)
+        if p >= s.len() || s[p] != ':' {
+            return (false, 0u64, 0u64, false)
+        }
+        let vs = json_scan_value(s, p + 1u64)
+        if !vs.4 {
+            return (false, 0u64, 0u64, false)
+        }
+        if eq_ci(s[k_start..k_end], target_key_lower) {
+            return (true, vs.0, vs.1, vs.3)
+        }
+        p = skip_ws(s, vs.2)
+        if p < s.len() && s[p] == ',' {
+            p = skip_ws(s, p + 1u64)
+        }
+    }
+    (false, 0u64, 0u64, false)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn parse_f64_bytes(raw: [u8], fallback: f64) -> f64 {
+    let b = trim_bounds(raw)
+    if b.0 >= b.1 {
+        return fallback
+    }
+    let s = raw[b.0..b.1]
+    let p: u64 = 0u64
+    let neg = false
+    if s[p] == '-' {
+        neg = true
+        p += 1u64
+    } else if s[p] == '+' {
+        p += 1u64
+    }
+    let val: f64 = 0.0
+    let any_digit = false
+    while p < s.len() && is_digit_byte(s[p]) {
+        val = val * 10.0 + (s[p] - '0').to_f64()
+        any_digit = true
+        p += 1u64
+    }
+    if p < s.len() && s[p] == '.' {
+        p += 1u64
+        let scale: f64 = 0.1
+        while p < s.len() && is_digit_byte(s[p]) {
+            val += (s[p] - '0').to_f64() * scale
+            scale *= 0.1
+            any_digit = true
+            p += 1u64
+        }
+    }
+    if !any_digit {
+        return fallback
+    }
+    if p < s.len() && (s[p] == 'e' || s[p] == 'E') {
+        p += 1u64
+        let eneg = false
+        if p < s.len() && s[p] == '-' {
+            eneg = true
+            p += 1u64
+        } else if p < s.len() && s[p] == '+' {
+            p += 1u64
+        }
+        let exp: i32 = 0i32
+        while p < s.len() && is_digit_byte(s[p]) {
+            if exp < 300i32 {
+                exp = exp * 10i32 + (s[p] - '0').to_i32()
+            }
+            p += 1u64
+        }
+        let signed_exp = if eneg { -exp } else { exp }
+        val *= std.f64.pow(10.0, signed_exp.to_f64())
+    }
+    if !is_finite_f64(val) {
+        return fallback
+    }
+    if neg { -val } else { val }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn parse_i64_bytes(raw: [u8], fallback: i64) -> i64 {
+    let b = trim_bounds(raw)
+    if b.0 >= b.1 {
+        return fallback
+    }
+    let s = raw[b.0..b.1]
+    let p: u64 = 0u64
+    let neg = false
+    if s[p] == '-' {
+        neg = true
+        p += 1u64
+    } else if s[p] == '+' {
+        p += 1u64
+    }
+    let val: i64 = 0i64
+    let any = false
+    while p < s.len() && is_digit_byte(s[p]) {
+        val = val * 10i64 + (s[p] - '0').to_i64()
+        any = true
+        p += 1u64
+    }
+    if !any {
+        return fallback
+    }
+    if neg { -val } else { val }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn json_get_f64(obj: [u8], key: [u8], fallback: f64) -> (bool, f64) {
+    let f = json_find_field(obj, key)
+    if !f.0 {
+        return (false, fallback)
+    }
+    (true, parse_f64_bytes(obj[f.1..f.2], fallback))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn json_get_i64(obj: [u8], key: [u8], fallback: i64) -> (bool, i64) {
+    let f = json_find_field(obj, key)
+    if !f.0 {
+        return (false, fallback)
+    }
+    if f.3 {
+        return (true, parse_i64_bytes(obj[f.1..f.2], fallback))
+    }
+    // Also accept float integers like `100.0`
+    let fv = parse_f64_bytes(obj[f.1..f.2], fallback.to_f64())
+    (true, round_even_i64(fv))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn json_get_bool(obj: [u8], key: [u8], fallback: bool) -> (bool, bool) {
+    let f = json_find_field(obj, key)
+    if !f.0 {
+        return (false, fallback)
+    }
+    let v = obj[f.1..f.2]
+    if eq_ci(v, b"true") || eq_ci(v, b"1") {
+        (true, true)
+    } else if eq_ci(v, b"false") || eq_ci(v, b"0") {
+        (true, false)
+    } else {
+        (false, fallback)
+    }
+}
+
+/// Parse pitch class at `s[start..]` returning `(found, pc, consumed_bytes, used_flat)`.
+@budget(max_heap_allocs: 0)
+pub fn parse_pitch_class_bytes(s: [u8], start: u64) -> (bool, u8, u64, bool) {
+    if start >= s.len() {
+        return (false, 0u8, 0u64, false)
+    }
+    let ch = to_lower_byte(s[start])
+    let base: i32 = if ch == 'c' {
+        0i32
+    } else if ch == 'd' {
+        2i32
+    } else if ch == 'e' {
+        4i32
+    } else if ch == 'f' {
+        5i32
+    } else if ch == 'g' {
+        7i32
+    } else if ch == 'a' {
+        9i32
+    } else if ch == 'b' {
+        11i32
+    } else {
+        return (false, 0u8, 0u64, false)
+    }
+    let consumed: u64 = 1u64
+    let semi = base
+    let used_flat = false
+    if start + 1u64 < s.len() {
+        let acc = s[start + 1u64]
+        if acc == '#' {
+            semi = (semi + 1i32) % 12i32
+            consumed = 2u64
+        } else if acc == 'b' {
+            semi = (semi + 11i32) % 12i32
+            consumed = 2u64
+            used_flat = true
+        }
+    }
+    (true, semi.to_u8(), consumed, used_flat)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn parse_key_info(raw: [u8]) -> KeyInfo {
+    let b = trim_bounds(raw)
+    if b.0 >= b.1 {
+        return KeyInfo { root_pc: 0u8, is_minor: false, use_flats: false }
+    }
+    let s = raw[b.0..b.1]
+    let p = parse_pitch_class_bytes(s, 0u64)
+    if !p.0 {
+        return KeyInfo { root_pc: 0u8, is_minor: false, use_flats: false }
+    }
+    let rpc = p.1
+    let rem = s[p.2..s.len()]
+    let rb = trim_bounds(rem)
+    let tail = rem[rb.0..rb.1]
+    let is_minor = eq_ci(tail, b"m")
+        || contains_ci(tail, b"min")
+        || contains_ci(tail, b"dor")
+        || contains_ci(tail, b"aeol")
+    let default_flats = if is_minor {
+        rpc == 2u8 || rpc == 7u8 || rpc == 0u8 || rpc == 5u8 || rpc == 10u8 || rpc == 3u8
+    } else {
+        rpc == 5u8 || rpc == 10u8 || rpc == 3u8 || rpc == 8u8 || rpc == 1u8
+    }
+    KeyInfo {
+        root_pc: rpc,
+        is_minor,
+        use_flats: p.3 || default_flats,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn is_pc_in_key(pc: u8, key: KeyInfo) -> bool {
+    let rel = ((pc.to_i32() - key.root_pc.to_i32() + 120i32) % 12i32)
+    if key.is_minor {
+        rel == 0i32 || rel == 2i32 || rel == 3i32 || rel == 5i32 || rel == 7i32 || rel == 8i32 || rel == 10i32 || rel == 11i32
+    } else {
+        rel == 0i32 || rel == 2i32 || rel == 4i32 || rel == 5i32 || rel == 7i32 || rel == 9i32 || rel == 11i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn pc_name_bytes(pc: u8, use_flats: bool) -> [u8] {
+    let idx = pc % 12u8
+    if use_flats {
+        match idx {
+            0u8 => b"C",
+            1u8 => b"Db",
+            2u8 => b"D",
+            3u8 => b"Eb",
+            4u8 => b"E",
+            5u8 => b"F",
+            6u8 => b"Gb",
+            7u8 => b"G",
+            8u8 => b"Ab",
+            9u8 => b"A",
+            10u8 => b"Bb",
+            _ => b"B",
+        }
+    } else {
+        match idx {
+            0u8 => b"C",
+            1u8 => b"C#",
+            2u8 => b"D",
+            3u8 => b"D#",
+            4u8 => b"E",
+            5u8 => b"F",
+            6u8 => b"F#",
+            7u8 => b"G",
+            8u8 => b"G#",
+            9u8 => b"A",
+            10u8 => b"A#",
+            _ => b"B",
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn tech_to_str(t: TechKind) -> str {
+    match t {
+        .Normal => "normal",
+        .PalmMute => "palm_mute",
+        .HammerOn => "hammer_on",
+        .PullOff => "pull_off",
+        .Slide => "slide",
+        .Bend => "bend",
+        .Vibrato => "vibrato",
+        .Harmonic => "harmonic",
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn parse_tech_bytes(raw: [u8]) -> (bool, TechKind) {
+    let b = trim_bounds(raw)
+    if b.0 >= b.1 {
+        return (false, .Normal)
+    }
+    let s = raw[b.0..b.1]
+    if eq_ci(s, b"palm_mute") || eq_ci(s, b"pm") || eq_ci(s, b"palmmute") {
+        (true, .PalmMute)
+    } else if eq_ci(s, b"hammer_on") || eq_ci(s, b"ho") || eq_ci(s, b"hammer") {
+        (true, .HammerOn)
+    } else if eq_ci(s, b"pull_off") || eq_ci(s, b"po") || eq_ci(s, b"pull") {
+        (true, .PullOff)
+    } else if eq_ci(s, b"slide") {
+        (true, .Slide)
+    } else if eq_ci(s, b"bend") {
+        (true, .Bend)
+    } else if eq_ci(s, b"vibrato") || eq_ci(s, b"vib") {
+        (true, .Vibrato)
+    } else if eq_ci(s, b"harmonic") || eq_ci(s, b"harm") {
+        (true, .Harmonic)
+    } else if eq_ci(s, b"normal") {
+        (true, .Normal)
+    } else {
+        (false, .Normal)
+    }
+}
+
+pub fn push_u64(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let tmp: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let x = v
+    while x > 0u64 {
+        tmp[n] = ('0' + (x % 10u64).to_u8())
+        x /= 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(tmp[n])
+    }
+}
+
+pub fn push_i64(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte('-')
+        let mag: u64 = if v == -9223372036854775808i64 {
+            9223372036854775808u64
+        } else {
+            (0i64 - v).to_u64()
+        }
+        push_u64(mut out, mag)
+    } else {
+        push_u64(mut out, v.to_u64())
+    }
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            let hex: [u8; 16] = b"0123456789abcdef"
+            out.push_byte(hex[((b >> 4u8) & 0x0fu8).to_u64()])
+            out.push_byte(hex[(b & 0x0fu8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+/// Unescape a JSON string slice (without outer quotes) into a fixed buffer, returning bytes written.
+@budget(max_heap_allocs: 0)
+pub fn unescape_into_fixed(raw: [u8], mut dst: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = 0u64
+    while i < raw.len() && n < dst.len() {
+        let c = raw[i]
+        if c == '\\' && i + 1u64 < raw.len() {
+            let nx = raw[i + 1u64]
+            let out_b: u8 = if nx == '"' {
+                '"'
+            } else if nx == '\\' {
+                '\\'
+            } else if nx == '/' {
+                '/'
+            } else if nx == 'n' {
+                '\n'
+            } else if nx == 'r' {
+                '\r'
+            } else if nx == 't' {
+                '\t'
+            } else {
+                nx
+            }
+            dst[n] = out_b
+            n += 1u64
+            i += 2u64
+        } else {
+            dst[n] = c
+            n += 1u64
+            i += 1u64
+        }
+    }
+    n
+}
+
+pub fn push_f64_dp(mut out: std.bytes.Bytes, val: f64, dp: u8) {
+    if !is_finite_f64(val) {
+        out.push_str("0.0")
+        return
+    }
+    let scale = if dp <= 1u8 {
+        10i64
+    } else if dp == 2u8 {
+        100i64
+    } else if dp == 3u8 {
+        1000i64
+    } else {
+        10000i64
+    }
+    let scaled = round_even_i64(val * scale.to_f64())
+    if scaled == 0i64 {
+        out.push_str("0.0")
+        return
+    }
+    let neg = scaled < 0i64
+    let mag = if neg { -scaled } else { scaled }
+    if neg {
+        out.push_byte('-')
+    }
+    let whole = mag / scale
+    let frac = mag % scale
+    push_i64(mut out, whole)
+    out.push_byte('.')
+    if frac == 0i64 {
+        out.push_byte('0')
+        return
+    }
+    let digits: [u8; 4] = [0u8; 4]
+    let width: u64 = if dp <= 1u8 {
+        1u64
+    } else if dp == 2u8 {
+        2u64
+    } else if dp == 3u8 {
+        3u64
+    } else {
+        4u64
+    }
+    let f = frac
+    let idx = width
+    while idx > 0u64 {
+        idx -= 1u64
+        digits[idx] = ('0' + (f % 10i64).to_u8())
+        f /= 10i64
+    }
+    let end = width
+    while end > 1u64 && digits[end - 1u64] == '0' {
+        end -= 1u64
+    }
+    let j: u64 = 0u64
+    while j < end {
+        out.push_byte(digits[j])
+        j += 1u64
+    }
+}

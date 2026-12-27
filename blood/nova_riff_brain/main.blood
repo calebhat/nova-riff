@@ -1,0 +1,169 @@
+/// CLI entry point for `bin/nova-blood-riff`.
+///
+/// Subcommands:
+///   compile-chart [JSON | -]   Compile MIDI notes/chords/events -> `nova.riff.chart.v1` JSON
+///   score-pass [JSON | -]      Score loop pass bar-by-bar + Riff Repeater speed step
+///   select-comp [JSON | -]     Contract-verified multi-pass per-bar comp winner selector
+///   bench [--iters N]          In-process zero-alloc tight-loop throughput benchmark
+///   --help                     Deterministic JSON usage summary
+namespace nova_riff_brain
+
+priv fn emit_line(mut buf: std.bytes.Bytes) needs { RiffSink } fails { std.sys.IoError } {
+    buf.push_byte('\n')
+    RiffSink.emit(buf)?
+}
+
+pub fn write_help_json(mut out: std.bytes.Bytes) {
+    out.push_str("{\"ok\":true,\"engine\":\"blood\",\"package\":\"nova_riff_brain\",\"version\":\"")
+    out.push_str(RIFF_BRAIN_VERSION)
+    out.push_str("\",\"schema\":\"")
+    out.push_str(CHART_SCHEMA)
+    out.push_str("\",\"commands\":[\"compile-chart\",\"score-pass\",\"select-comp\",\"bench\",\"--help\"]}")
+}
+
+pub fn write_bench_json(mut out: std.bytes.Bytes, iters: u64, elapsed_ns: u64, checksum: u64) {
+    let ns_per_iter = if iters > 0u64 { elapsed_ns.to_f64() / iters.to_f64() } else { 0.0 }
+    out.push_str("{\"ok\":true,\"engine\":\"blood\",\"package\":\"nova_riff_brain\",\"iters\":")
+    push_u64(mut out, iters)
+    out.push_str(",\"elapsed_ns\":")
+    push_u64(mut out, elapsed_ns)
+    out.push_str(",\"ns_per_iter\":")
+    push_f64_dp(mut out, ns_per_iter, 2u8)
+    out.push_str(",\"checksum\":")
+    push_u64(mut out, checksum)
+    out.push_byte('}')
+}
+
+priv fn read_all_stdin(mut dst: std.bytes.Bytes) needs { RiffReader } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    while true {
+        chunk.clear()
+        let got = RiffReader.read_chunk(mut chunk)?
+        if got == 0u64 {
+            break
+        }
+        dst.push_bytes(chunk)
+    }
+}
+
+priv fn extract_json_payload(args: Vec<str>, mut payload: std.bytes.Bytes)
+    needs { RiffReader }
+    fails { std.sys.IoError, RiffArgError }
+{
+    if args.len() <= 1u64 {
+        read_all_stdin(mut payload)?
+        if payload.is_empty() {
+            fail RiffArgError { message: "missing JSON argument or stdin '-'" }
+        }
+        return
+    }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-" || a == "--stdin" {
+            read_all_stdin(mut payload)?
+            return
+        }
+        if (a == "--json" || a == "--req") && i + 1u64 < args.len() {
+            payload.push_str(args[i + 1u64])
+            return
+        }
+        payload.push_str(a)
+        return
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { RiffReader, RiffSink, RiffClock }
+    fails { std.sys.IoError, RiffArgError }
+{
+    let out = std.bytes.Bytes.with_capacity(8192)
+    if args.is_empty() {
+        write_help_json(mut out)
+        emit_line(mut out)?
+        return 0u8
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        write_help_json(mut out)
+        emit_line(mut out)?
+        return 0u8
+    }
+
+    if cmd == "compile-chart" || cmd == "compile_chart" {
+        let payload = std.bytes.Bytes.with_capacity(4096)
+        extract_json_payload(args, mut payload)?
+        if !compile_chart_json(payload, mut out) {
+            fail RiffArgError { message: "invalid compile-chart JSON request" }
+        }
+        emit_line(mut out)?
+        return 0u8
+    }
+
+    if cmd == "score-pass" || cmd == "score_pass" {
+        let payload = std.bytes.Bytes.with_capacity(4096)
+        extract_json_payload(args, mut payload)?
+        if !score_pass_json(payload, mut out) {
+            fail RiffArgError { message: "invalid score-pass JSON request" }
+        }
+        emit_line(mut out)?
+        return 0u8
+    }
+
+    if cmd == "select-comp" || cmd == "select_comp" {
+        let payload = std.bytes.Bytes.with_capacity(4096)
+        extract_json_payload(args, mut payload)?
+        if !select_comp_json(payload, mut out) {
+            fail RiffArgError { message: "invalid select-comp JSON request" }
+        }
+        emit_line(mut out)?
+        return 0u8
+    }
+
+    if cmd == "bench" {
+        let iters: u64 = 5000u64
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--iters" || a == "-n") && i + 1u64 < args.len() {
+                let nb: [u8] = args[i + 1u64]
+                let v = parse_i64_bytes(nb, 5000i64)
+                iters = if v < 1i64 { 1u64 } else { v.to_u64() }
+                i += 2u64
+            } else {
+                let nb: [u8] = a
+                let v = parse_i64_bytes(nb, 5000i64)
+                iters = if v < 1i64 { 1u64 } else { v.to_u64() }
+                i += 1u64
+            }
+        }
+        let t0 = RiffClock.now_ns()
+        let checksum = run_bench_checksum(iters)
+        let t1 = RiffClock.now_ns()
+        let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
+        write_bench_json(mut out, iters, elapsed, checksum)
+        emit_line(mut out)?
+        return 0u8
+    }
+
+    fail RiffArgError { message: "unknown subcommand: $cmd" }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock }
+{
+    let args = std.os.args()
+    provide { RiffReader.Stdin, RiffSink.Stdout, RiffClock.Live } {
+        try {
+            run_cli(args)?
+        } catch {
+            RiffArgError { message } => {
+                std.sys.Stdio.eprintln("nova-blood-riff error: $message")
+                2u8
+            },
+            std.sys.IoError { .. } => {
+                1u8
+            },
+        }
+    }
+}

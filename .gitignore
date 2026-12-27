@@ -1,0 +1,43 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+bin/
+
+# Compiled binaries and libraries
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.clap
+*.exe
+
+# CMake artifacts
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+compile_commands.json
+install_manifest.txt
+_deps/
+
+# Temporary audio / preview renders / DAW scratch files
+*.png
+!docs/nova-riff-preview.png
+*.wav
+*.flac
+*.bwproject
+
+# Editor & OS metadata
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+.cache/

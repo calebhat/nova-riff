@@ -1,0 +1,255 @@
+/// 5-Level Rocksmith Dynamic Difficulty Scaler (`difficulty.blood`).
+///
+/// Level 1: Downbeat roots (bar downbeats only, single root note, normal tech)
+/// Level 2: Quarter roots / 5ths (quarter-beat grid, single root/5th notes, normal tech)
+/// Level 3: Core groove / dyads (8th-note grid, 2-note power dyads on guitar chords, palm_mute/slide)
+/// Level 4: Triads / most notes (16th-note grid, 3-note triads/power shapes, hammer_on/pull_off/vibrato)
+/// Level 5: Full voicings & full riffs (100% of events, up to 6-string grips, bends & harmonics)
+///
+/// All functions execute with `@budget(max_heap_allocs: 0)` and monotonic difficulty contracts.
+namespace nova_riff_brain
+
+/// Maximum active sounding strings allowed for a chord event at `difficulty` (1..5).
+@budget(max_heap_allocs: 0)
+pub fn max_chord_notes_for_difficulty(difficulty: i32, inst: InstrumentKind) -> u8
+    requires difficulty >= 1i32 && difficulty <= 5i32
+    ensures { r => r >= 1u8 && r <= 6u8 }
+{
+    if inst == InstrumentKind.Bass {
+        if difficulty <= 3i32 {
+            return 1u8
+        }
+        if difficulty == 4i32 {
+            return 2u8
+        }
+        return 4u8
+    }
+    match difficulty {
+        1i32 => 1u8,
+        2i32 => 1u8,
+        3i32 => 2u8,
+        4i32 => 3u8,
+        _ => 6u8,
+    }
+}
+
+/// Return true if event at `beat` (relative to `start_beat`, with `beats_per_bar`) passes
+/// the rhythmic grid gate for `difficulty` (1..5).
+///
+/// Strictly monotonic across `1 -> 2 -> 3 -> 4 -> 5`:
+///   L1 subset of L2 subset of L3 subset of L4 subset of L5!
+@budget(max_heap_allocs: 0)
+pub fn beat_passes_difficulty_grid(
+    rel_beat: f64,
+    beats_per_bar: i32,
+    is_first_in_bar: bool,
+    difficulty: i32,
+) -> bool
+    requires difficulty >= 1i32 && difficulty <= 5i32 && beats_per_bar >= 1i32
+{
+    if difficulty >= 5i32 {
+        return true
+    }
+    let bpb = beats_per_bar.to_f64()
+    let non_neg = if rel_beat < 0.0 { 0.0 } else { rel_beat }
+    let bar_idx = (non_neg / bpb).to_i64()
+    let in_bar = non_neg - (bar_idx.to_f64() * bpb)
+
+    // Level 1: bar downbeats (or first available event in that bar)
+    let is_l1 = in_bar <= 0.16 || (bpb - in_bar) <= 0.08 || is_first_in_bar
+    if difficulty == 1i32 {
+        return is_l1
+    }
+    if is_l1 {
+        return true
+    }
+
+    // Fractional position within beat [0.0, 1.0)
+    let beat_int = in_bar.to_i64()
+    let frac = in_bar - beat_int.to_f64()
+
+    // Level 2: quarter-note pulse
+    let is_l2 = frac <= 0.16 || frac >= 0.84
+    if difficulty == 2i32 {
+        return is_l2
+    }
+    if is_l2 {
+        return true
+    }
+
+    // Level 3: eighth-note groove (0.0 and 0.5)
+    let is_l3 = abs_f64(frac - 0.5) <= 0.16
+    if difficulty == 3i32 {
+        return is_l3
+    }
+    if is_l3 {
+        return true
+    }
+
+    // Level 4: sixteenth-note grid (0.0, 0.25, 0.5, 0.75) — filters only 32nd/grace flurries
+    abs_f64(frac - 0.25) <= 0.10 || abs_f64(frac - 0.75) <= 0.10
+}
+
+/// Filter technique tags appropriate for `difficulty` (1..5).
+@budget(max_heap_allocs: 0)
+pub fn filter_tech_for_difficulty(
+    tech: TechKind,
+    bend_cents: i32,
+    slide_to_fret: i32,
+    difficulty: i32,
+) -> (TechKind, i32, i32)
+    requires difficulty >= 1i32 && difficulty <= 5i32
+{
+    if difficulty <= 2i32 {
+        return (.Normal, 0i32, -1i32)
+    }
+    if difficulty == 3i32 {
+        if tech == .PalmMute {
+            return (.PalmMute, 0i32, -1i32)
+        }
+        if tech == .Slide && slide_to_fret >= 0i32 {
+            return (.Slide, 0i32, slide_to_fret)
+        }
+        return (.Normal, 0i32, -1i32)
+    }
+    if difficulty == 4i32 {
+        if tech == .Bend || tech == .Harmonic {
+            return (.Normal, 0i32, -1i32)
+        }
+        if tech == .Slide && slide_to_fret >= 0i32 {
+            return (.Slide, 0i32, slide_to_fret)
+        }
+        return (tech, 0i32, -1i32)
+    }
+    (tech, bend_cents, slide_to_fret)
+}
+
+/// Scale a sorted stream of `SourceEvent`s (`src[0..src_count]`) according to
+/// `difficulty` (1..5), writing filtered/simplified `SourceEvent`s into `dst`
+/// and returning `out_count`.
+@budget(max_heap_allocs: 0)
+pub fn scale_events_for_difficulty(
+    src: [SourceEvent; 256],
+    src_count: u64,
+    mut dst: [SourceEvent; 256],
+    difficulty: i32,
+    inst: InstrumentKind,
+    start_beat: f64,
+    beats_per_bar: i32,
+) -> u64
+    requires src_count <= MAX_SOURCE_EVENTS && difficulty >= 1i32 && difficulty <= 5i32 && beats_per_bar >= 1i32
+    ensures { n => n <= src_count }
+{
+    if src_count == 0u64 {
+        return 0u64
+    }
+    let max_notes = max_chord_notes_for_difficulty(difficulty, inst)
+    let bpb_f = beats_per_bar.to_f64()
+    let last_seen_bar: i64 = -999999i64
+    let out_n: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < src_count {
+        let ev = src[i]
+        let rel = if ev.beat >= start_beat { ev.beat - start_beat } else { 0.0 }
+        let bar_idx = (rel / bpb_f).to_i64()
+        let first_in_bar = bar_idx != last_seen_bar
+        if first_in_bar {
+            last_seen_bar = bar_idx
+        }
+
+        // At Level 4, also drop ultra-rapid ornamental 32nd notes (< 0.18 beats after previous kept event)
+        let rapid_ornament = difficulty == 4i32
+            && out_n > 0u64
+            && !first_in_bar
+            && (ev.beat - dst[out_n - 1u64].beat) < 0.18
+
+        if !rapid_ornament && beat_passes_difficulty_grid(rel, beats_per_bar, first_in_bar, difficulty) {
+            let scaled = ev
+            // Cap pitches count to max_notes (keeping lowest/root -> 5th -> triad tones)
+            if scaled.pitch_count > max_notes {
+                scaled.pitch_count = max_notes
+            }
+            if max_notes == 1u8 && scaled.has_hint_frets {
+                // Keep only the lowest active hinted string at L1/L2
+                let kept_one = false
+                let s: u64 = 0u64
+                while s < 6u64 {
+                    if scaled.hint_frets[s] >= 0i8 {
+                        if !kept_one {
+                            kept_one = true
+                        } else {
+                            scaled.hint_frets[s] = -1i8
+                        }
+                    }
+                    s += 1u64
+                }
+            }
+            let tf = filter_tech_for_difficulty(
+                scaled.tech,
+                scaled.bend_cents.to_i32(),
+                scaled.slide_to_fret.to_i32(),
+                difficulty,
+            )
+            scaled.tech = tf.0
+            scaled.bend_cents = tf.1.to_i16()
+            scaled.slide_to_fret = tf.2.to_i8()
+
+            dst[out_n] = scaled
+            out_n += 1u64
+        }
+        i += 1u64
+    }
+
+    // At Levels 1..2, gently extend truncated sustains into empty space up to bar boundary / next event
+    if difficulty <= 2i32 && out_n > 0u64 {
+        let k: u64 = 0u64
+        while k < out_n {
+            let cur_beat = dst[k].beat
+            let rel = if cur_beat >= start_beat { cur_beat - start_beat } else { 0.0 }
+            let bar_end = start_beat + (((rel / bpb_f).to_i64() + 1i64).to_f64() * bpb_f)
+            let next_limit = if k + 1u64 < out_n && dst[k + 1u64].beat < bar_end {
+                dst[k + 1u64].beat
+            } else {
+                bar_end
+            }
+            let target_min_dur = if difficulty == 1i32 { 2.0 } else { 1.0 }
+            if dst[k].dur < target_min_dur && next_limit > cur_beat {
+                let avail = next_limit - cur_beat
+                dst[k].dur = if avail < target_min_dur { avail } else { target_min_dur }
+            }
+            k += 1u64
+        }
+    }
+
+    out_n
+}
+
+/// Reduce a solved 6-string/4-string chord grip in-place to at most `max_notes` lowest sounding
+/// strings (e.g., L1/L2 -> 1 root string, L3 -> 2-string power dyad, L4 -> 3-string triad/power,
+/// L5 -> full 6-string grip).
+@budget(max_heap_allocs: 0)
+pub fn trim_grip_to_max_notes(
+    frets_in: [i32; 6],
+    num_strings: u64,
+    max_notes: u8,
+) -> [i32; 6]
+    requires num_strings >= 4u64 && num_strings <= 6u64 && max_notes >= 1u8
+{
+    let out = frets_in
+    let kept: u8 = 0u8
+    let s: u64 = 0u64
+    while s < 6u64 {
+        if s >= num_strings {
+            out[s] = -1i32
+        } else if out[s] >= 0i32 {
+            if kept < max_notes {
+                kept += 1u8
+            } else {
+                out[s] = -1i32
+            }
+        }
+        s += 1u64
+    }
+    out
+}

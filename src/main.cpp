@@ -1,0 +1,931 @@
+#include "nova_riff_chart.h"
+#include "nova_riff_comper.h"
+#include "nova_riff_dsp.h"
+#include "nova_riff_gp.h"
+#include "nova_riff_highway.h"
+#include "nova_riff_shm.h"
+#include "nova_riff_stretcher.h"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace nova_riff;
+
+struct CliOptions {
+    std::string chart_path;
+    std::string gp_path;
+    std::string instrument_override; // "" | "guitar" | "bass"
+    int difficulty_override = 0;     // 0 = keep chart default, 1..5 = override
+    std::string render_preview_png;
+    std::string preview_bass_png;
+    bool headless_sim = false;
+    std::string out_wav_path = "/tmp/nova-riff-comp.wav";
+    double override_bpm = 0.0;
+    bool show_help = false;
+};
+
+void printUsage(const char* prog) {
+    std::printf(
+        "Usage: %s [options]\n"
+        "\n"
+        "NOVA Riff — 120+ fps 3D Guitar & Bass Highway, Riff Repeater & Auto-Comper\n"
+        "\n"
+        "Options:\n"
+        "  --chart <path.json>       Load nova.riff.chart.v1 JSON chart\n"
+        "  --gp <file.gp*>           Import Guitar Pro (.gp3/.gp4/.gp5/.gpx/.gp) file\n"
+        "  --instrument guitar|bass  Select or override target instrument\n"
+        "  --difficulty <1..5>       Set initial Rocksmith Dynamic Difficulty level\n"
+        "  --render-preview <png>    Render offscreen 1440x900 PNG preview and exit 0\n"
+        "  --preview-bass <png>      Render offscreen 1440x900 4-string bass PNG preview\n"
+        "  --headless-sim            Run 3-pass 4-bar DI recording + auto-comp simulation\n"
+        "  --out-wav <path.wav>      Output 24-bit 48 kHz WAV path for --headless-sim\n"
+        "  --bpm <tempo>             Optional tempo override for --headless-sim\n"
+        "  -h, --help                Show this help text\n",
+        prog);
+}
+
+bool parseArgs(int argc, char** argv, CliOptions& out, std::string* err) {
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto needNext = [&](const char* flag) -> const char* {
+            if (i + 1 >= argc) {
+                if (err) *err = std::string("missing value after ") + flag;
+                return nullptr;
+            }
+            return argv[++i];
+        };
+
+        if (a == "-h" || a == "--help") {
+            out.show_help = true;
+            return true;
+        } else if (a == "--chart") {
+            const char* v = needNext("--chart");
+            if (!v) return false;
+            out.chart_path = v;
+        } else if (a == "--gp") {
+            const char* v = needNext("--gp");
+            if (!v) return false;
+            out.gp_path = v;
+        } else if (a == "--instrument") {
+            const char* v = needNext("--instrument");
+            if (!v) return false;
+            out.instrument_override = v;
+            if (out.instrument_override != "guitar" && out.instrument_override != "bass") {
+                if (err) *err = "--instrument must be 'guitar' or 'bass'";
+                return false;
+            }
+        } else if (a == "--difficulty") {
+            const char* v = needNext("--difficulty");
+            if (!v) return false;
+            out.difficulty_override = std::clamp(std::atoi(v), 1, 5);
+        } else if (a == "--render-preview") {
+            const char* v = needNext("--render-preview");
+            if (!v) return false;
+            out.render_preview_png = v;
+        } else if (a == "--preview-bass") {
+            const char* v = needNext("--preview-bass");
+            if (!v) return false;
+            out.preview_bass_png = v;
+        } else if (a == "--headless-sim") {
+            out.headless_sim = true;
+        } else if (a == "--out-wav") {
+            const char* v = needNext("--out-wav");
+            if (!v) return false;
+            out.out_wav_path = v;
+        } else if (a == "--bpm") {
+            const char* v = needNext("--bpm");
+            if (!v) return false;
+            out.override_bpm = std::atof(v);
+        } else {
+            if (err) *err = "unknown argument: " + a;
+            return false;
+        }
+    }
+    return true;
+}
+
+// Opens NOVA_RIFF_SHM_PATH (supports both POSIX "/nova-riff-sync" and filesystem paths like
+// "/tmp/nova-bitwig-ws9/shm/nova-riff-sync" for isolated sandbox verification)
+const NovaRiffShm* openConfiguredRiffShmReadOnly() noexcept {
+    const char* env_p = std::getenv("NOVA_RIFF_SHM_PATH");
+    if (!env_p || !env_p[0]) {
+        return openRiffShmReadOnly();
+    }
+    if (env_p[0] == '/' && std::strchr(env_p + 1, '/') == nullptr) {
+        return openRiffShmReadOnly(env_p);
+    }
+    const int fd = open(env_p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return nullptr;
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || static_cast<size_t>(st.st_size) < sizeof(NovaRiffShm)) {
+        close(fd);
+        return nullptr;
+    }
+    void* mapped = mmap(nullptr, sizeof(NovaRiffShm), PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED || !mapped) return nullptr;
+    const auto* shm = static_cast<const NovaRiffShm*>(mapped);
+    if (shm->magic.load(std::memory_order_acquire) != kNovaRiffMagic ||
+        shm->version.load(std::memory_order_acquire) != kNovaRiffVersion) {
+        munmap(mapped, sizeof(NovaRiffShm));
+        return nullptr;
+    }
+    return shm;
+}
+
+// Synthesize realistic plucked dry DI guitar/bass note or chord into buffer
+void addPluckedNote(std::vector<float>& buf,
+                    int64_t onset_frame,
+                    int64_t dur_frames,
+                    double freq_hz,
+                    float amp,
+                    double sr = 48000.0) {
+    if (freq_hz < 20.0 || dur_frames <= 0) return;
+    int64_t total = static_cast<int64_t>(buf.size());
+    int64_t start = std::max<int64_t>(0, onset_frame);
+    int64_t end = std::min<int64_t>(total, onset_frame + dur_frames);
+    if (start >= end) return;
+
+    const double two_pi = 6.283185307179586;
+    for (int64_t i = start; i < end; ++i) {
+        double t = static_cast<double>(i - onset_frame) / sr;
+        double attack = std::min(1.0, t / 0.0022);
+        double env = attack * std::exp(-t * 2.6);
+        // Pick transient + rich DI harmonic series (1f, 2f, 3f, 4f)
+        double transient = (t < 0.004) ? (0.30 * std::sin(two_pi * 1650.0 * t) * std::exp(-t * 700.0)) : 0.0;
+        double sig = 0.56 * std::sin(two_pi * freq_hz * t) +
+                     0.30 * std::sin(two_pi * 2.0 * freq_hz * t + 0.3) +
+                     0.16 * std::sin(two_pi * 3.0 * freq_hz * t + 0.7) +
+                     0.08 * std::sin(two_pi * 4.0 * freq_hz * t + 1.1) +
+                     transient;
+        buf[static_cast<size_t>(i)] += static_cast<float>(amp * env * sig);
+    }
+}
+
+int runHeadlessSim(const RiffChart& base_chart, const CliOptions& opts) {
+    constexpr double kSampleRate = 48000.0;
+
+    // Resolve effective BPM: CLI --bpm > active /dev/shm/nova-riff-sync > chart.bpm
+    double eff_bpm = base_chart.bpm;
+    if (opts.override_bpm > 1.0) {
+        eff_bpm = opts.override_bpm;
+    } else if (const NovaRiffShm* shm = openConfiguredRiffShmReadOnly()) {
+        eff_bpm = resolveEffectiveBpm(shm, base_chart.bpm);
+        closeRiffShm(shm);
+    }
+
+    int bpb = std::max(1, base_chart.beats_per_bar);
+    double loop_start = base_chart.start_beat;
+    double loop_beats = static_cast<double>(bpb * 4); // 4-bar comp verification window
+    double loop_end = loop_start + loop_beats;
+
+    LoopComper comper;
+    comper.init(kSampleRate);
+    LoopCompConfig cfg;
+    cfg.sample_rate = kSampleRate;
+    cfg.bpm = eff_bpm;
+    cfg.ppq_loop_start = loop_start;
+    cfg.ppq_loop_end = loop_end;
+    cfg.beats_per_bar = static_cast<uint32_t>(bpb);
+    comper.configureLoop(cfg);
+    comper.setLiveBpm(eff_bpm);
+
+    const int64_t exact_frames = comper.exactLoopFrames();
+    const double frames_per_beat = (60.0 / eff_bpm) * kSampleRate;
+    const bool is_bass = (base_chart.instrument == "bass" || base_chart.strings == 4);
+
+    RiffDspEngine dsp;
+    dsp.init(kSampleRate, is_bass ? InstrumentMode::Bass : InstrumentMode::Guitar, 512);
+
+    // 3 passes x 4 bars:
+    // Pass 0 nails Bar 0 & Bar 2, flubs Bar 1 (wrong fret + late), sloppy Bar 3
+    // Pass 1 nails Bar 1, sloppy Bar 3
+    // Pass 2 nails Bar 3
+    std::vector<std::vector<BrainBridge::BarPassMetrics>> brain_passes(3, std::vector<BrainBridge::BarPassMetrics>(4));
+
+    for (int pass = 0; pass < 3; ++pass) {
+        std::vector<float> pass_audio(static_cast<size_t>(exact_frames), 0.0f);
+
+        for (int bar = 0; bar < 4; ++bar) {
+            // Pass 0 nails Bars 0 & 2; Pass 1 nails Bar 1; Pass 2 nails Bar 3 -> winners [0, 1, 0, 2]
+            const bool best_take_for_bar = ((bar == 0 && pass == 0) ||
+                                            (bar == 1 && pass == 1) ||
+                                            (bar == 2 && pass == 0) ||
+                                            (bar == 3 && pass == 2));
+            const bool flub_bar = (pass == 0 && bar == 1) || (pass == 1 && bar == 2) || (pass == 2 && bar == 0);
+            const bool sloppy_bar = !best_take_for_bar && !flub_bar;
+            double timing_err_ms = flub_bar ? 46.0 : (sloppy_bar ? 24.0 : 2.0);
+            int semitone_err = flub_bar ? 2 : 0;
+
+            double bar_beat0 = loop_start + static_cast<double>(bar * bpb);
+            double bar_beat1 = bar_beat0 + static_cast<double>(bpb);
+
+            int events_in_bar = 0;
+            for (const auto& ev : base_chart.events) {
+                if (ev.beat < bar_beat0 - 1e-6 || ev.beat >= bar_beat1 - 1e-6) continue;
+                ++events_in_bar;
+                int64_t onset_f = static_cast<int64_t>(std::llround((ev.beat - loop_start) * frames_per_beat +
+                                                                    (timing_err_ms * 1e-3 * kSampleRate)));
+                int64_t dur_f = std::max<int64_t>(2400, static_cast<int64_t>(std::llround(ev.dur * frames_per_beat)));
+                size_t n_pitches = std::max<size_t>(1, ev.pitches.size());
+                float per_note_amp = 0.42f / std::sqrt(static_cast<float>(n_pitches));
+
+                for (int midi_p : ev.pitches) {
+                    int actual_midi = midi_p + semitone_err;
+                    if (is_bass && actual_midi >= 38) actual_midi -= 12; // Sounding E1=28..G2=43
+                    double hz = 440.0 * std::pow(2.0, (actual_midi - 69) / 12.0);
+                    addPluckedNote(pass_audio, onset_f, dur_f, hz, per_note_amp, kSampleRate);
+                }
+            }
+
+            // Ensure non-empty musical bar audio even if custom chart had sparse bars
+            if (events_in_bar == 0) {
+                for (int q = 0; q < bpb; ++q) {
+                    int64_t onset_f = static_cast<int64_t>(std::llround((bar * bpb + q) * frames_per_beat +
+                                                                        (timing_err_ms * 1e-3 * kSampleRate)));
+                    int root_midi = (is_bass ? 29 : 41) + semitone_err;
+                    double hz = 440.0 * std::pow(2.0, (root_midi - 69) / 12.0);
+                    addPluckedNote(pass_audio, onset_f, static_cast<int64_t>(frames_per_beat * 0.9), hz, 0.38f, kSampleRate);
+                }
+            }
+
+            float acc = flub_bar ? 0.38f : (sloppy_bar ? 0.76f : 0.992f);
+            float pkt = flub_bar ? 0.45f : (sloppy_bar ? 0.68f : 0.975f);
+            acc = std::clamp(acc, 0.0f, 1.0f);
+            pkt = std::clamp(pkt, 0.0f, 1.0f);
+
+            comper.setBarPerformanceScore(static_cast<size_t>(pass), static_cast<size_t>(bar), acc, pkt);
+            brain_passes[static_cast<size_t>(pass)][static_cast<size_t>(bar)] = BrainBridge::BarPassMetrics{
+                base_chart.beatToBarNumber(bar_beat0),
+                acc * 100.0,
+                pkt * 100.0,
+                timing_err_ms,
+                28.0,
+                false
+            };
+        }
+
+        // Run blocks through sub-12ms DSP engine + pre-allocated LoopComper RAM capture
+        dsp.reset();
+        constexpr size_t kBlk = 256;
+        for (size_t off = 0; off < pass_audio.size(); off += kBlk) {
+            size_t cnt = std::min(kBlk, pass_audio.size() - off);
+            double blk_ppq = loop_start + static_cast<double>(off) / frames_per_beat;
+            DspBlockResult dres{};
+            dsp.processBlock(pass_audio.data() + off, cnt, static_cast<int64_t>(off), blk_ppq, eff_bpm, dres);
+        }
+        comper.writePassSamples(static_cast<size_t>(pass), 0, pass_audio.data(), pass_audio.size());
+    }
+
+    auto brain_sel = BrainBridge::instance().selectComp(brain_passes);
+    std::array<uint8_t, kMaxCompBars> explicit_winners{};
+    for (size_t b = 0; b < 4 && b < brain_sel.winners.size(); ++b) {
+        explicit_winners[b] = static_cast<uint8_t>(std::clamp(brain_sel.winners[b], 0, 2));
+    }
+
+    CompStitchResult stitch{};
+    if (!comper.stitchAndWriteWav24(opts.out_wav_path, explicit_winners.data(), stitch) || !stitch.ok) {
+        std::fprintf(stderr, "ERROR: LoopComper::stitchAndWriteWav24 failed for %s\n", opts.out_wav_path.c_str());
+        return 1;
+    }
+
+    JsonValue out = JsonValue::makeObject();
+    out.set("ok", JsonValue::makeBool(true));
+    out.set("passes", JsonValue::makeInt(3));
+    out.set("bars", JsonValue::makeInt(4));
+    out.set("bpm", JsonValue::makeNumber(eff_bpm));
+    out.set("sample_rate", JsonValue::makeInt(48000));
+    out.set("exact_frames", JsonValue::makeInt(stitch.exact_frames));
+    out.set("comp_score_pct", JsonValue::makeNumber(brain_sel.comp_score_pct));
+    out.set("max_splice_discontinuity", JsonValue::makeNumber(stitch.max_splice_discontinuity));
+    out.set("out_wav", JsonValue::makeString(opts.out_wav_path));
+
+    JsonValue win_arr = JsonValue::makeArray();
+    for (int b = 0; b < 4; ++b) {
+        win_arr.push(JsonValue::makeInt(explicit_winners[static_cast<size_t>(b)]));
+    }
+    out.set("winners", std::move(win_arr));
+
+    std::printf("%s\n", out.dump(false).c_str());
+    return 0;
+}
+
+HighwayHudState makeShowcasePreviewState(const RiffChart& chart) {
+    HighwayHudState st;
+    st.current_beat = chart.start_beat;
+    st.live_bpm = chart.bpm;
+    st.loop_start_beat = chart.start_beat;
+    st.loop_end_beat = std::min(chart.end_beat, chart.start_beat + static_cast<double>(chart.beats_per_bar * 4));
+    if (st.loop_end_beat <= st.loop_start_beat) {
+        st.loop_end_beat = st.loop_start_beat + static_cast<double>(chart.beats_per_bar * 4);
+    }
+    st.is_playing = true;
+    st.is_looping = true;
+    st.shm_tap_active = true;
+    st.bitwig_connected = true;
+    st.audio_source_label = (chart.instrument == "bass") ? "SHM TAP: Live Bass" : "SHM TAP: Live Guitar";
+    st.current_pass = 3;
+    st.comp_score_pct = (chart.instrument == "bass") ? 97.1 : 95.7;
+    st.pitch_detected = true;
+    st.detected_midi = (chart.instrument == "bass") ? 29 : 41;
+    st.detected_note_name = (chart.instrument == "bass") ? "F1" : "F2";
+    st.detected_cents = (chart.instrument == "bass") ? 1.4 : 2.3;
+    st.active_bend_cents = (chart.instrument == "bass") ? 0.0 : 194.0;
+    st.target_bend_cents = (chart.instrument == "bass") ? 0 : 200;
+    st.input_peak_dbfs = -10.8;
+    st.mean_pocket_ms = -2.1;
+    st.in_pocket_pct = 94.0;
+    st.fps_estimate = 165.0;
+    st.wall_time_sec = 2.0;
+    st.hit_sparks.push_back(HitSpark{
+        0,
+        1,
+        3, // PERFECT
+        0, // IN_POCKET
+        -3,
+        1.82
+    });
+    return st;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    CliOptions opts;
+    std::string arg_err;
+    if (!parseArgs(argc, argv, opts, &arg_err)) {
+        std::fprintf(stderr, "Error: %s\n", arg_err.c_str());
+        printUsage(argv[0]);
+        return 2;
+    }
+    if (opts.show_help) {
+        printUsage(argv[0]);
+        return 0;
+    }
+
+    // Load initial chart from --chart, --gp, SHM zero-arg hydration, or musical showcase default
+    RiffChart chart;
+    bool explicit_chart_loaded = false;
+
+    if (!opts.chart_path.empty()) {
+        std::string err;
+        if (!RiffChart::loadFromFile(opts.chart_path, chart, &err)) {
+            std::fprintf(stderr, "Failed loading chart: %s\n", err.c_str());
+            return 1;
+        }
+        explicit_chart_loaded = true;
+    } else if (!opts.gp_path.empty()) {
+        GpImportOptions gp_opts;
+        gp_opts.preferred_instrument = opts.instrument_override;
+        gp_opts.difficulty = (opts.difficulty_override > 0) ? opts.difficulty_override : 5;
+        std::string err;
+        if (!GuitarProImporter::importFile(opts.gp_path, chart, gp_opts, &err)) {
+            std::fprintf(stderr, "Failed importing Guitar Pro file: %s\n", err.c_str());
+            return 1;
+        }
+        explicit_chart_loaded = true;
+    }
+
+    // Zero-arg .bwproject VST3/CLAP chart auto-hydration on startup (when no --chart/--gp given)
+    uint64_t last_seen_chart_seq = 0;
+    std::string last_pushed_chart_json;
+    std::string active_ipc_sock;
+    std::string active_track_name = (opts.instrument_override == "bass") ? "Live Bass" : "Live Guitar";
+
+    if (!explicit_chart_loaded && opts.render_preview_png.empty() && opts.preview_bass_png.empty()) {
+        if (const NovaRiffShm* boot_shm = openConfiguredRiffShmReadOnly()) {
+            std::string shm_json;
+            uint64_t cseq = 0;
+            if (readChartJson(boot_shm, shm_json, &cseq, &active_ipc_sock, &active_track_name)) {
+                RiffChart hydrated;
+                if (RiffChart::parseFromJson(shm_json, hydrated, nullptr)) {
+                    chart = std::move(hydrated);
+                    last_seen_chart_seq = cseq;
+                    explicit_chart_loaded = true;
+                }
+            }
+            closeRiffShm(boot_shm);
+        }
+    }
+
+    if (!explicit_chart_loaded) {
+        chart = (opts.instrument_override == "bass") ? makeShowcaseBassChart() : makeShowcaseGuitarChart();
+    }
+
+    if (!opts.instrument_override.empty() && chart.instrument != opts.instrument_override) {
+        chart.instrument = opts.instrument_override;
+        chart.strings = (opts.instrument_override == "bass") ? 4 : 6;
+        chart.normalizeInstrumentDefaults();
+    }
+    if (opts.difficulty_override >= 1 && opts.difficulty_override <= 5) {
+        BrainBridge::applyDynamicDifficulty(chart, opts.difficulty_override);
+    }
+
+    // Offscreen PNG Preview Modes (zero GPU/Wayland/X11 display required)
+    if (!opts.render_preview_png.empty() || !opts.preview_bass_png.empty()) {
+        OmarchyTheme theme = OmarchyTheme::loadDefaultOrUser();
+        HighwayRenderer renderer;
+        std::string err;
+
+        if (!opts.render_preview_png.empty()) {
+            HighwayHudState st = makeShowcasePreviewState(chart);
+            if (!renderer.renderPreviewPng(opts.render_preview_png, 1440, 900, chart, st, theme, &err)) {
+                std::fprintf(stderr, "Preview render failed: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        if (!opts.preview_bass_png.empty()) {
+            RiffChart bass_chart = (explicit_chart_loaded && chart.instrument == "bass")
+                                       ? chart
+                                       : makeShowcaseBassChart();
+            HighwayHudState bst = makeShowcasePreviewState(bass_chart);
+            if (!renderer.renderPreviewPng(opts.preview_bass_png, 1440, 900, bass_chart, bst, theme, &err)) {
+                std::fprintf(stderr, "Bass preview render failed: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    // Headless 3-Pass 4-Bar DI Comp Simulation Mode
+    if (opts.headless_sim) {
+        return runHeadlessSim(chart, opts);
+    }
+
+    // ========================================================================
+    // Live 120-240 fps SDL3 + OpenGL 3.3 Core Interactive Note Highway
+    // ========================================================================
+    SDL_SetHint(SDL_HINT_APP_NAME, "NOVA Riff");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+
+    SDL_Window* win = SDL_CreateWindow(
+        "NOVA Riff — 3D Guitar & Bass Highway",
+        1440, 900,
+        SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (!win) {
+        std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+
+    SDL_GLContext gl_ctx = SDL_GL_CreateContext(win);
+    if (!gl_ctx) {
+        std::fprintf(stderr, "SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return 1;
+    }
+    SDL_GL_MakeCurrent(win, gl_ctx);
+    SDL_GL_SetSwapInterval(1); // High-refresh Wayland VSync (120-240 Hz)
+
+    HighwayRenderer renderer;
+    std::string gl_err;
+    if (!renderer.initOpenGL(&gl_err)) {
+        std::fprintf(stderr, "OpenGL 3.3 init failed: %s\n", gl_err.c_str());
+        SDL_GL_DestroyContext(gl_ctx);
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return 1;
+    }
+
+    OmarchyTheme theme = OmarchyTheme::loadDefaultOrUser();
+    BitwigRpcClient bitwig_rpc;
+    PipeWireCapture pw_capture;
+    bool pw_attempted = false;
+
+    const NovaRiffShm* shm = openConfiguredRiffShmReadOnly();
+    uint64_t shm_di_cursor = UINT64_MAX;
+
+    RiffDspEngine dsp;
+    dsp.init(48000.0, chart.instrument == "bass" ? InstrumentMode::Bass : InstrumentMode::Guitar, 4096);
+
+    LoopComper comper;
+    comper.init(48000.0);
+    auto reconfigureComper = [&](double loop_s, double loop_e, double bpm) {
+        LoopCompConfig lcfg;
+        lcfg.sample_rate = 48000.0;
+        lcfg.bpm = std::max(20.0, bpm);
+        lcfg.ppq_loop_start = loop_s;
+        lcfg.ppq_loop_end = std::max(loop_s + static_cast<double>(chart.beats_per_bar), loop_e);
+        lcfg.beats_per_bar = static_cast<uint32_t>(std::max(1, chart.beats_per_bar));
+        comper.configureLoop(lcfg);
+    };
+
+    StemStretcher stretcher;
+    stretcher.init(2, 48000.0, 4096);
+    stretcher.setSpeed(static_cast<float>(chart.speed_pct) / 100.0f);
+
+    HighwayHudState hud;
+    hud.current_beat = chart.start_beat;
+    hud.live_bpm = chart.bpm;
+    hud.loop_start_beat = chart.start_beat;
+    hud.loop_end_beat = std::min(chart.end_beat, chart.start_beat + static_cast<double>(chart.beats_per_bar * 4));
+    if (hud.loop_end_beat <= hud.loop_start_beat) {
+        hud.loop_end_beat = hud.loop_start_beat + static_cast<double>(chart.beats_per_bar * 4);
+    }
+    hud.is_playing = false;
+    hud.is_looping = true;
+    hud.shm_tap_active = false;
+    hud.current_pass = 1;
+    reconfigureComper(hud.loop_start_beat, hud.loop_end_beat, chart.bpm);
+
+    auto showToast = [&](std::string msg) {
+        hud.status_toast = std::move(msg);
+        hud.status_toast_until_sec = hud.wall_time_sec + 2.4;
+    };
+
+    // Async background VST3/CLAP chart persistence helper (never stalls 120+ fps UI)
+    auto scheduleChartSaveBack = [&]() {
+        if (active_ipc_sock.empty()) return;
+        RiffChart snap_copy = chart;
+        std::string sock_copy = active_ipc_sock;
+        last_pushed_chart_json = snap_copy.toJsonString(false);
+        std::thread([sock_copy, snap_copy]() {
+            BitwigRpcClient::pushChartToVstSocket(sock_copy, snap_copy, nullptr);
+        }).detach();
+    };
+
+    std::array<float, 4096> audio_scratch{};
+    auto t_boot = std::chrono::steady_clock::now();
+    auto t_prev = t_boot;
+    double last_shm_probe_sec = -10.0;
+    double last_theme_probe_sec = 0.0;
+    double prev_beat = hud.current_beat;
+    int pocket_count = 0;
+    int in_pocket_hits = 0;
+    double pocket_offset_sum_ms = 0.0;
+
+    bool running = true;
+    while (running) {
+        auto t_now = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(t_now - t_prev).count();
+        t_prev = t_now;
+        dt = std::clamp(dt, 0.0001, 0.1);
+        hud.wall_time_sec = std::chrono::duration<double>(t_now - t_boot).count();
+        hud.fps_estimate = 0.92 * hud.fps_estimate + 0.08 * (1.0 / dt);
+
+        // Hot-reload Omarchy desktop theme every ~1.5s if mtime changed
+        if (hud.wall_time_sec - last_theme_probe_sec > 1.5) {
+            last_theme_probe_sec = hud.wall_time_sec;
+            OmarchyTheme probed = OmarchyTheme::loadDefaultOrUser();
+            if (probed.loaded_mtime != theme.loaded_mtime) {
+                theme = probed;
+            }
+        }
+
+        // Re-probe /dev/shm/nova-riff-sync if not mapped yet
+        if (!shm && (hud.wall_time_sec - last_shm_probe_sec > 0.30)) {
+            last_shm_probe_sec = hud.wall_time_sec;
+            shm = openConfiguredRiffShmReadOnly();
+            shm_di_cursor = UINT64_MAX;
+        }
+
+        // Watch NovaRiffShm::chart_seq for live Bitwig project-tab switch / auto-hydration
+        if (shm) {
+            uint64_t cur_cseq = shm->chart_seq.load(std::memory_order_acquire);
+            if (cur_cseq > 0 && (cur_cseq & 1u) == 0u && cur_cseq != last_seen_chart_seq) {
+                std::string new_json;
+                uint64_t verified_seq = 0;
+                std::string new_sock, new_track;
+                if (readChartJson(shm, new_json, &verified_seq, &new_sock, &new_track)) {
+                    last_seen_chart_seq = verified_seq;
+                    if (!new_sock.empty()) active_ipc_sock = new_sock;
+                    if (!new_track.empty()) active_track_name = new_track;
+
+                    if (new_json != last_pushed_chart_json) {
+                        RiffChart hydrated;
+                        if (RiffChart::parseFromJson(new_json, hydrated, nullptr)) {
+                            chart = std::move(hydrated);
+                            dsp.setInstrumentMode(chart.instrument == "bass" ? InstrumentMode::Bass
+                                                                             : InstrumentMode::Guitar);
+                            stretcher.setSpeed(static_cast<float>(chart.speed_pct) / 100.0f);
+                            showToast("Hydrated chart from Bitwig: " + chart.title);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Poll SDL3 events & keyboard shortcuts
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) {
+                running = false;
+            } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
+                SDL_Keycode key = ev.key.key;
+                SDL_Keymod mod = ev.key.mod;
+
+                if (key == SDLK_Q) {
+                    running = false;
+                } else if (key == SDLK_ESCAPE) {
+                    if (hud.show_help_overlay) hud.show_help_overlay = false;
+                    else running = false;
+                } else if (key == SDLK_QUESTION || key == SDLK_F1 ||
+                           (key == SDLK_SLASH && (mod & SDL_KMOD_SHIFT))) {
+                    hud.show_help_overlay = !hud.show_help_overlay;
+                } else if (key == SDLK_SPACE) {
+                    bool target_play = !hud.is_playing;
+                    hud.is_playing = target_play;
+                    std::thread([&bitwig_rpc, target_play]() {
+                        bitwig_rpc.setPlaying(target_play, nullptr);
+                    }).detach();
+                    showToast(target_play ? "PLAYBACK: PLAYING" : "PLAYBACK: PAUSED");
+                } else if (key == SDLK_R) {
+                    hud.riff_repeater_on = !hud.riff_repeater_on;
+                    showToast(hud.riff_repeater_on ? "RIFF REPEATER: ON" : "RIFF REPEATER: OFF");
+                } else if (key == SDLK_W) {
+                    hud.wait_for_note = !hud.wait_for_note;
+                    if (!hud.wait_for_note) stretcher.setWaitForNoteFreeze(false);
+                    showToast(hud.wait_for_note ? "WAIT-FOR-NOTE: ON" : "WAIT-FOR-NOTE: OFF");
+                } else if (key == SDLK_LEFTBRACKET || key == SDLK_RIGHTBRACKET) {
+                    int delta = (key == SDLK_RIGHTBRACKET) ? 5 : -5;
+                    chart.speed_pct = std::clamp(chart.speed_pct + delta, 25, 125);
+                    stretcher.setSpeed(static_cast<float>(chart.speed_pct) / 100.0f);
+                    double scaled_bpm = chart.bpm * (static_cast<double>(chart.speed_pct) / 100.0);
+                    std::thread([&bitwig_rpc, scaled_bpm]() {
+                        bitwig_rpc.setTempo(scaled_bpm, nullptr);
+                    }).detach();
+                    scheduleChartSaveBack();
+                    showToast("SPEED: " + std::to_string(chart.speed_pct) + "%");
+                } else if (key == SDLK_MINUS || key == SDLK_EQUALS) {
+                    double shift = static_cast<double>(chart.beats_per_bar * 4) * ((key == SDLK_EQUALS) ? 1.0 : -1.0);
+                    double loop_len = std::max(static_cast<double>(chart.beats_per_bar),
+                                               hud.loop_end_beat - hud.loop_start_beat);
+                    double new_start = std::max(0.0, hud.loop_start_beat + shift);
+                    hud.loop_start_beat = new_start;
+                    hud.loop_end_beat = new_start + loop_len;
+                    hud.current_beat = new_start;
+                    reconfigureComper(hud.loop_start_beat, hud.loop_end_beat, hud.live_bpm);
+                    std::thread([&bitwig_rpc, new_start, loop_len]() {
+                        bitwig_rpc.setLoopAndPosition(new_start, loop_len, true, nullptr);
+                    }).detach();
+                    showToast("LOOP SHIFTED TO BAR " + std::to_string(chart.beatToBarNumber(new_start)));
+                } else if (key >= SDLK_1 && key <= SDLK_5) {
+                    int lvl = static_cast<int>(key - SDLK_1) + 1;
+                    BrainBridge::applyDynamicDifficulty(chart, lvl);
+                    scheduleChartSaveBack();
+                    showToast("DYNAMIC DIFFICULTY: " + std::to_string(lvl) + "/5");
+                } else if (key == SDLK_I) {
+                    hud.invert_strings = !hud.invert_strings;
+                    showToast(hud.invert_strings ? "STRING ORDER: TAB (LOW-E BOTTOM)"
+                                                 : "STRING ORDER: ROCKSMITH (LOW-E TOP)");
+                } else if (key == SDLK_T) {
+                    hud.tuner_focus = !hud.tuner_focus;
+                    showToast(hud.tuner_focus ? "TUNER FOCUS: ON" : "TUNER FOCUS: OFF");
+                } else if (key == SDLK_M) {
+                    hud.recomp_replace_mode = !hud.recomp_replace_mode;
+                    showToast(hud.recomp_replace_mode ? "DROP-COMP: REPLACE OLD CLIP"
+                                                      : "DROP-COMP: LAYER NEW CLIP");
+                } else if (key == SDLK_C) {
+                    CompStitchResult sres{};
+                    std::string wav_out = "/tmp/nova-riff-comp.wav";
+                    if (comper.stitchAndWriteWav24(wav_out, nullptr, sres) && sres.ok) {
+                        std::string trk = active_track_name;
+                        double ls = hud.loop_start_beat;
+                        double le = hud.loop_end_beat;
+                        bool repl = hud.recomp_replace_mode;
+                        showToast("DROPPING STITCHED COMP TO BITWIG...");
+                        std::thread([wav_out, trk, ls, le, repl]() {
+                            BitwigRpcClient::triggerCliDropComp(wav_out, trk, ls, le, repl, nullptr, nullptr);
+                        }).detach();
+                    } else {
+                        showToast("NO RECORDED LOOP PASSES YET TO COMP");
+                    }
+                }
+            }
+        }
+
+        // 1. Transport Sync & Dynamic DAW BPM Override (#1346)
+        TransportSnapshot snap{};
+        bool shm_fresh = shm && readTransportSnapshot(shm, snap) && snap.valid && !snap.stale;
+        if (shm_fresh) {
+            hud.shm_tap_active = snap.isTapActive();
+            hud.bitwig_connected = true;
+            hud.live_bpm = resolveEffectiveBpm(snap, chart.bpm);
+            comper.setLiveBpm(hud.live_bpm);
+
+            hud.is_playing = snap.isPlaying();
+            hud.is_looping = snap.isLooping();
+            hud.current_beat = snap.interpolated_ppq;
+            if (snap.ppq_loop_end > snap.ppq_loop_start + 0.5) {
+                if (std::fabs(snap.ppq_loop_start - hud.loop_start_beat) > 1e-3 ||
+                    std::fabs(snap.ppq_loop_end - hud.loop_end_beat) > 1e-3) {
+                    hud.loop_start_beat = snap.ppq_loop_start;
+                    hud.loop_end_beat = snap.ppq_loop_end;
+                    reconfigureComper(hud.loop_start_beat, hud.loop_end_beat, hud.live_bpm);
+                    for (auto& e : chart.events) e.judged = false;
+                }
+            }
+            if (!active_track_name.empty()) {
+                hud.audio_source_label = "SHM TAP: " + active_track_name;
+            } else {
+                hud.audio_source_label = "SHM TAP: Bitwig Live";
+            }
+            float pk = std::max(1e-5f, snap.input_peak);
+            hud.input_peak_dbfs = 20.0 * std::log10(static_cast<double>(pk));
+        } else {
+            hud.shm_tap_active = false;
+            if (!pw_attempted) {
+                pw_attempted = true;
+                pw_capture.start(chart.instrument, 48000, nullptr);
+            }
+            hud.pipewire_active = pw_capture.isActive();
+            hud.audio_source_label = hud.pipewire_active
+                                         ? ("PIPEWIRE: " + pw_capture.targetPortName())
+                                         : "STANDALONE CLOCK";
+            double standalone_bpm = chart.bpm * (static_cast<double>(chart.speed_pct) / 100.0);
+            hud.live_bpm = standalone_bpm;
+            comper.setLiveBpm(standalone_bpm);
+
+            if (hud.is_playing && !stretcher.isWaitForNoteFrozen()) {
+                hud.current_beat += dt * (standalone_bpm / 60.0);
+                if (hud.is_looping && hud.loop_end_beat > hud.loop_start_beat &&
+                    hud.current_beat >= hud.loop_end_beat) {
+                    hud.current_beat = hud.loop_start_beat +
+                                       std::fmod(hud.current_beat - hud.loop_start_beat,
+                                                 hud.loop_end_beat - hud.loop_start_beat);
+                }
+            }
+        }
+
+        // Detect loop wrap-around -> score completed pass & persist bar_mastery to VST3/CLAP
+        if (hud.is_looping && prev_beat > hud.current_beat + 1.0) {
+            bool mastery_changed = false;
+            int b_start = chart.beatToBarNumber(hud.loop_start_beat);
+            int b_end = chart.beatToBarNumber(std::max(hud.loop_start_beat, hud.loop_end_beat - 0.01));
+            for (int b = b_start; b <= b_end; ++b) {
+                double b0 = static_cast<double>((b - 1) * chart.beats_per_bar);
+                double b1 = b0 + static_cast<double>(chart.beats_per_bar);
+                int total_ev = 0;
+                double grade_sum = 0.0;
+                for (const auto& cev : chart.events) {
+                    if (cev.beat >= b0 - 1e-4 && cev.beat < b1 - 1e-4) {
+                        ++total_ev;
+                        if (cev.judged && cev.last_grade > 0) {
+                            grade_sum += (cev.last_grade == 3 ? 100.0 : (cev.last_grade == 2 ? 86.0 : 68.0));
+                        }
+                    }
+                }
+                if (total_ev > 0 && grade_sum > 0.0) {
+                    double score = grade_sum / static_cast<double>(total_ev);
+                    auto& bm = chart.bar_mastery[b];
+                    bm.bar_number = b;
+                    if (score > bm.score_pct) {
+                        bm.score_pct = score;
+                        bm.locked = (bm.score_pct >= 95.0);
+                        mastery_changed = true;
+                    }
+                }
+            }
+            for (auto& cev : chart.events) cev.judged = false;
+            hud.current_pass = static_cast<int>(comper.activePassIndex()) + 1;
+            if (mastery_changed) scheduleChartSaveBack();
+        }
+        prev_beat = hud.current_beat;
+
+        // Prime expected chord / pitch hint in sub-12ms DSP engine for upcoming event
+        const RiffEvent* next_ev = nullptr;
+        for (const auto& cev : chart.events) {
+            if (!cev.judged && std::fabs(cev.beat - hud.current_beat) <= 0.35) {
+                next_ev = &cev;
+                break;
+            }
+        }
+        if (next_ev) {
+            if (next_ev->is_chord) {
+                int8_t flist[kMaxChordNotes] = {-1, -1, -1, -1, -1, -1};
+                uint8_t tlist[kMaxChordNotes] = {40, 45, 50, 55, 59, 64};
+                for (int s = 0; s < chart.strings && s < static_cast<int>(kMaxChordNotes); ++s) {
+                    flist[s] = static_cast<int8_t>(next_ev->frets[static_cast<size_t>(s)]);
+                    tlist[s] = static_cast<uint8_t>(chart.tuning[static_cast<size_t>(s)]);
+                }
+                dsp.setExpectedChord(ChordTemplate::fromFrets(
+                    next_ev->chord_name.c_str(), flist, tlist, static_cast<size_t>(chart.strings)));
+            } else {
+                dsp.clearExpectedChord();
+                if (!next_ev->pitches.empty()) {
+                    int exp_m = next_ev->pitches[0];
+                    if (chart.instrument == "bass" && exp_m >= 38) exp_m -= 12;
+                    dsp.setAnchorMidiHint(exp_m);
+                }
+            }
+
+            // Wait-For-Note freeze check in standalone practice mode
+            if (hud.wait_for_note && !shm_fresh && hud.is_playing && hud.current_beat >= next_ev->beat) {
+                stretcher.setWaitForNoteFreeze(true);
+            }
+        }
+
+        // 2. Drain live DI samples (from SHM ring or PipeWire fallback) -> DSP & LoopComper
+        size_t got_samples = 0;
+        if (shm_fresh) {
+            got_samples = drainDiSamples(shm, shm_di_cursor, audio_scratch.data(),
+                                         static_cast<uint32_t>(audio_scratch.size()));
+        } else if (hud.pipewire_active) {
+            got_samples = pw_capture.drainSamples(audio_scratch.data(), audio_scratch.size());
+            float pk = std::max(1e-5f, pw_capture.lastPeakLinear());
+            hud.input_peak_dbfs = 20.0 * std::log10(static_cast<double>(pk));
+        }
+
+        if (got_samples > 0) {
+            DspBlockResult dres{};
+            if (shm_fresh) {
+                dsp.processBlockWithShm(shm, chart.bpm, audio_scratch.data(), got_samples,
+                                        snap.host_sample_pos, hud.current_beat, dres);
+            } else {
+                dsp.processBlock(audio_scratch.data(), got_samples, 0, hud.current_beat, hud.live_bpm, dres);
+            }
+            comper.captureBlock(audio_scratch.data(), got_samples, hud.current_beat,
+                                hud.live_bpm, hud.is_playing, hud.is_looping);
+
+            if (dres.pitch.pitched && dres.pitch.midi_note > 0) {
+                hud.pitch_detected = true;
+                hud.detected_midi = dres.pitch.midi_note;
+                hud.detected_note_name = HighwayRenderer::midiToNoteName(dres.pitch.midi_note);
+                hud.detected_cents = dres.pitch.cents_offset;
+                hud.active_bend_cents = std::max(0.0f, dres.pitch.bend_cents_from_anchor);
+            }
+
+            if (next_ev && (dres.num_onsets > 0 || dres.pitch.locked || dres.chord.matched)) {
+                double onset_ppq = (dres.num_onsets > 0) ? dres.onsets[0].onset_ppq : hud.current_beat;
+                int32_t err_ms = static_cast<int32_t>(std::llround(
+                    beatOffsetToMs(onset_ppq - next_ev->beat, hud.live_bpm)));
+                int32_t exp_midi = next_ev->pitches.empty() ? 40 : next_ev->pitches[0];
+                int32_t det_midi = dres.pitch.midi_note;
+                if (chart.instrument == "bass" && exp_midi >= 38 && det_midi < 38) {
+                    exp_midi -= 12;
+                }
+                int32_t packed = BrainBridge::instance().gradeHitRaw(
+                    exp_midi,
+                    det_midi,
+                    static_cast<int32_t>(std::llround(dres.pitch.cents_offset)),
+                    err_ms,
+                    next_ev->is_chord ? 1 : 0,
+                    dres.chord.chord_score_x1000);
+                int grade = packed & 0x3;
+                int timing = (packed >> 2) & 0x3;
+                if (grade > 0) {
+                    next_ev->judged = true;
+                    next_ev->last_grade = grade;
+                    next_ev->last_timing = timing;
+                    next_ev->last_offset_ms = err_ms;
+                    stretcher.notifyNoteMatched();
+
+                    ++pocket_count;
+                    if (std::abs(err_ms) <= 18) ++in_pocket_hits;
+                    pocket_offset_sum_ms += err_ms;
+                    hud.mean_pocket_ms = pocket_offset_sum_ms / static_cast<double>(pocket_count);
+                    hud.in_pocket_pct = 100.0 * static_cast<double>(in_pocket_hits) / static_cast<double>(pocket_count);
+
+                    hud.hit_sparks.push_back(HitSpark{
+                        next_ev->primaryString(),
+                        next_ev->primaryFret(),
+                        grade,
+                        timing,
+                        err_ms,
+                        hud.wall_time_sec
+                    });
+                    if (hud.hit_sparks.size() > 16) {
+                        hud.hit_sparks.erase(hud.hit_sparks.begin());
+                    }
+                }
+            }
+        }
+
+        int vw = 1440, vh = 900;
+        SDL_GetWindowSizeInPixels(win, &vw, &vh);
+        renderer.renderOpenGLFrame(vw, vh, chart, hud, theme);
+        SDL_GL_SwapWindow(win);
+    }
+
+    pw_capture.stop();
+    if (shm) closeRiffShm(shm);
+    renderer.shutdownOpenGL();
+    SDL_GL_DestroyContext(gl_ctx);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    return 0;
+}

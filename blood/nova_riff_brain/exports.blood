@@ -1,0 +1,80 @@
+/// Frozen Contract 4: 4 `@export` C-ABI functions compiled into
+/// `bin/libnova_riff_brain.so`, `tools/blood/nova_riff_brain/libnova_riff_brain.a`,
+/// and `tools/blood/nova_riff_brain/nova_riff_brain.h`.
+///
+/// Buffer convention (Frozen Contract 4):
+/// - `nova_riff_compile_chart`, `nova_riff_score_pass`, and `nova_riff_select_comp`
+///   return the number of UTF-8 JSON bytes written to `out`, or `0` on error/overflow.
+/// - `nova_riff_grade_hit_raw` is a zero-JSON `<50ns` scalar hit classifier.
+namespace nova_riff_brain
+
+priv fn copy_or_zero_on_overflow(buf: std.bytes.Bytes, mut out: [u8]) -> u64 {
+    let n = buf.len()
+    if n == 0u64 || n > out.len() {
+        return 0u64
+    }
+    let _ = std.slice.copy_bytes(mut out, buf)
+    if n < out.len() {
+        out[n] = 0u8
+    }
+    n
+}
+
+@export("nova_riff_compile_chart")
+pub fn cabi_compile_chart(req: [u8], mut out: [u8]) -> u64 {
+    if req.is_empty() || out.is_empty() {
+        return 0u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let ok = compile_chart_json(req, mut buf)
+    if !ok {
+        return 0u64
+    }
+    copy_or_zero_on_overflow(buf, mut out)
+}
+
+@export("nova_riff_score_pass")
+pub fn cabi_score_pass(req: [u8], mut out: [u8]) -> u64 {
+    if req.is_empty() || out.is_empty() {
+        return 0u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let ok = score_pass_json(req, mut buf)
+    if !ok {
+        return 0u64
+    }
+    copy_or_zero_on_overflow(buf, mut out)
+}
+
+@export("nova_riff_select_comp")
+pub fn cabi_select_comp(req: [u8], mut out: [u8]) -> u64 {
+    if req.is_empty() || out.is_empty() {
+        return 0u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let ok = select_comp_json(req, mut buf)
+    if !ok {
+        return 0u64
+    }
+    copy_or_zero_on_overflow(buf, mut out)
+}
+
+@export("nova_riff_grade_hit_raw")
+@budget(max_heap_allocs: 0)
+pub fn cabi_grade_hit_raw(
+    expected_midi: i32,
+    detected_midi: i32,
+    cents_err: i32,
+    onset_err_ms: i32,
+    is_chord: i32,
+    chord_score_x1000: i32,
+) -> i32 {
+    grade_hit_scalar(
+        expected_midi,
+        detected_midi,
+        cents_err,
+        onset_err_ms,
+        is_chord,
+        chord_score_x1000,
+    )
+}

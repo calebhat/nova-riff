@@ -1,0 +1,2073 @@
+/// Zero-Heap-Alloc Viterbi DP Fretboard Solver, Chord Grip & Finger Assigner,
+/// Technique Inferrer, Hand-Box Grouper, and `nova.riff.chart.v1` Compiler.
+namespace nova_riff_brain
+
+@budget(max_heap_allocs: 0)
+pub fn default_SourceEvent() -> SourceEvent {
+    SourceEvent {
+        beat: 0.0,
+        dur: 1.0,
+        pitches: [0i16; 6],
+        bend_cents: 0i16,
+        hint_frets: [-1i8; 6],
+        chord_name_buf: [0u8; 12],
+        pitch_count: 0u8,
+        has_chord_target: false,
+        chord_root_pc: 0u8,
+        chord_quality: .Major,
+        chord_name_len: 0u8,
+        has_hint_frets: false,
+        vel: 100u8,
+        tech: .Normal,
+        has_explicit_tech: false,
+        slide_to_fret: -1i8,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn default_SolvedEvent() -> SolvedEvent {
+    SolvedEvent {
+        beat: 0.0,
+        dur: 1.0,
+        pitches: [0i16; 6],
+        bend_cents: 0i16,
+        chord_name_buf: [0u8; 12],
+        frets: [-1i8; 6],
+        fingers: [0u8; 6],
+        is_chord: false,
+        chord_name_len: 0u8,
+        pitch_count: 0u8,
+        hand_pos: 1i8,
+        primary_string: 0i8,
+        tech: .Normal,
+        has_explicit_tech: false,
+        slide_to_fret: -1i8,
+        vel: 100u8,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn frets_i8_to_i32(fr: [i8; 6]) -> [i32; 6] {
+    [
+        fr[0].to_i32(),
+        fr[1].to_i32(),
+        fr[2].to_i32(),
+        fr[3].to_i32(),
+        fr[4].to_i32(),
+        fr[5].to_i32(),
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn frets_i32_to_i8(fr: [i32; 6]) -> [i8; 6] {
+    [
+        clamp_i32(fr[0], -1i32, 24i32).to_i8(),
+        clamp_i32(fr[1], -1i32, 24i32).to_i8(),
+        clamp_i32(fr[2], -1i32, 24i32).to_i8(),
+        clamp_i32(fr[3], -1i32, 24i32).to_i8(),
+        clamp_i32(fr[4], -1i32, 24i32).to_i8(),
+        clamp_i32(fr[5], -1i32, 24i32).to_i8(),
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fingers_i32_to_u8(fg: [i32; 6]) -> [u8; 6] {
+    [
+        clamp_i32(fg[0], 0i32, 4i32).to_u8(),
+        clamp_i32(fg[1], 0i32, 4i32).to_u8(),
+        clamp_i32(fg[2], 0i32, 4i32).to_u8(),
+        clamp_i32(fg[3], 0i32, 4i32).to_u8(),
+        clamp_i32(fg[4], 0i32, 4i32).to_u8(),
+        clamp_i32(fg[5], 0i32, 4i32).to_u8(),
+    ]
+}
+
+/// Parse a chord symbol byte slice (`"F5"`, `"Dm"`, `"Bbmaj7"`, `"F#m7/C#"`, `"Cadd9"`, `"Dsus4"`).
+@budget(max_heap_allocs: 0)
+pub fn parse_chord_symbol_bytes(raw: [u8]) -> (bool, u8, ChordQuality) {
+    let b = trim_bounds(raw)
+    if b.0 >= b.1 {
+        return (false, 0u8, .Major)
+    }
+    let s = raw[b.0..b.1]
+    let p = parse_pitch_class_bytes(s, 0u64)
+    if !p.0 {
+        return (false, 0u8, .Major)
+    }
+    let root_pc = p.1
+    let q_start = p.2
+    let q_end = s.len()
+    let i = q_start
+    while i < s.len() {
+        if s[i] == '(' || s[i] == '/' {
+            q_end = i
+            break
+        }
+        i += 1u64
+    }
+    while q_end > q_start && is_space_byte(s[q_end - 1u64]) {
+        q_end -= 1u64
+    }
+    let q = s[q_start..q_end]
+    if q.is_empty() || eq_ci(q, b"maj") || eq_ci(q, b"6") || eq_ci(q, b"add6") {
+        return (true, root_pc, .Major)
+    }
+    if eq_ci(q, b"5") || eq_ci(q, b"no3") {
+        return (true, root_pc, .Power5)
+    }
+    if (q.len() == 2u64 && q[0] == 'M' && (q[1] == '7' || q[1] == '9'))
+        || eq_ci(q, b"maj7")
+        || eq_ci(q, b"maj9")
+        || eq_ci(q, b"maj13")
+    {
+        return (true, root_pc, .Maj7)
+    }
+    if eq_ci(q, b"m") || eq_ci(q, b"min") || eq_ci(q, b"m6") || eq_ci(q, b"min6") {
+        return (true, root_pc, .Minor)
+    }
+    if eq_ci(q, b"m7") || eq_ci(q, b"min7") || eq_ci(q, b"m11") || eq_ci(q, b"min11") {
+        return (true, root_pc, .Min7)
+    }
+    if eq_ci(q, b"m9") || eq_ci(q, b"min9") {
+        return (true, root_pc, .Min9)
+    }
+    if eq_ci(q, b"7") || eq_ci(q, b"dom7") || eq_ci(q, b"9") || eq_ci(q, b"11") || eq_ci(q, b"13") {
+        return (true, root_pc, .Dom7)
+    }
+    if eq_ci(q, b"sus2") {
+        return (true, root_pc, .Sus2)
+    }
+    if eq_ci(q, b"sus4") || eq_ci(q, b"7sus4") || eq_ci(q, b"9sus4") {
+        return (true, root_pc, .Sus4)
+    }
+    if eq_ci(q, b"add9") {
+        return (true, root_pc, .Add9)
+    }
+    if eq_ci(q, b"dim") || eq_ci(q, b"dim7") || eq_ci(q, b"m7b5") || eq_ci(q, b"o") {
+        return (true, root_pc, .Dim)
+    }
+    if eq_ci(q, b"aug") || eq_ci(q, b"+") {
+        return (true, root_pc, .Aug)
+    }
+    (false, 0u8, .Major)
+}
+
+/// Parse a note token like `"F2"`, `"Bb3"`, `"G"`, `"E1"` into `(ok, pc, midi_or_neg1)`.
+@budget(max_heap_allocs: 0)
+pub fn parse_note_token_bytes(raw: [u8]) -> (bool, u8, i32) {
+    let b = trim_bounds(raw)
+    if b.0 >= b.1 {
+        return (false, 0u8, -1i32)
+    }
+    let s = raw[b.0..b.1]
+    let p = parse_pitch_class_bytes(s, 0u64)
+    if !p.0 {
+        return (false, 0u8, -1i32)
+    }
+    let pc = p.1
+    let pos = p.2
+    if pos < s.len() {
+        let neg_oct = s[pos] == '-'
+        let d_pos = if neg_oct { pos + 1u64 } else { pos }
+        if d_pos < s.len() && is_digit_byte(s[d_pos]) {
+            let oct_mag = (s[d_pos] - '0').to_i32()
+            let oct = if neg_oct { -oct_mag } else { oct_mag }
+            let midi = (oct + 1i32) * 12i32 + pc.to_i32()
+            return (true, pc, clamp_i32(midi, 0i32, 127i32))
+        }
+    }
+    (true, pc, -1i32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_chord_label_fixed(
+    root_pc: u8,
+    qual: ChordQuality,
+    use_flats: bool,
+    mut dst: [u8; 12],
+) -> u8 {
+    let rn = pc_name_bytes(root_pc, use_flats)
+    let suffix: [u8] = match qual {
+        .Major => b"",
+        .Minor => b"m",
+        .Power5 => b"5",
+        .Dom7 => b"7",
+        .Maj7 => b"maj7",
+        .Min7 => b"m7",
+        .Sus2 => b"sus2",
+        .Sus4 => b"sus4",
+        .Add9 => b"add9",
+        .Min9 => b"m9",
+        .Dim => b"dim",
+        .Aug => b"aug",
+    }
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rn.len() && n < 12u64 {
+        dst[n] = rn[i]
+        n += 1u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < suffix.len() && n < 12u64 {
+        dst[n] = suffix[i]
+        n += 1u64
+        i += 1u64
+    }
+    n.to_u8()
+}
+
+/// Infer chord root, quality, and display name from 2..6 ascending MIDI pitches.
+@budget(max_heap_allocs: 0)
+pub fn infer_chord_from_pitches(
+    pitches: [i16; 6],
+    count: u8,
+    use_flats: bool,
+    mut name_buf: [u8; 12],
+) -> (bool, u8, ChordQuality, u8) {
+    if count < 2u8 {
+        return (false, 0u8, .Major, 0u8)
+    }
+    let p0 = pitches[0].to_i32()
+    let root_pc = ((p0 % 12i32 + 12i32) % 12i32).to_u8()
+    let mask: u16 = 0u16
+    let i: u64 = 0u64
+    while i < count.to_u64() && i < 6u64 {
+        let rel = ((pitches[i].to_i32() - p0) % 12i32 + 12i32) % 12i32
+        mask = mask | (1u16 << rel.to_u16())
+        i += 1u64
+    }
+    let has_m3 = (mask & (1u16 << 3u16)) != 0u16
+    let has_M3 = (mask & (1u16 << 4u16)) != 0u16
+    let has_2 = (mask & (1u16 << 2u16)) != 0u16
+    let has_4 = (mask & (1u16 << 5u16)) != 0u16
+    let has_b5 = (mask & (1u16 << 6u16)) != 0u16
+    let has_5 = (mask & (1u16 << 7u16)) != 0u16
+    let has_aug5 = (mask & (1u16 << 8u16)) != 0u16
+    let has_b7 = (mask & (1u16 << 10u16)) != 0u16
+    let has_M7 = (mask & (1u16 << 11u16)) != 0u16
+
+    let qual: ChordQuality = if has_m3 && has_b5 && !has_5 {
+        .Dim
+    } else if has_M3 && has_aug5 && !has_5 {
+        .Aug
+    } else if has_m3 && has_b7 && has_2 {
+        .Min9
+    } else if has_m3 && has_b7 {
+        .Min7
+    } else if has_M3 && has_M7 {
+        .Maj7
+    } else if has_M3 && has_b7 {
+        .Dom7
+    } else if has_M3 && has_2 {
+        .Add9
+    } else if has_m3 {
+        .Minor
+    } else if has_M3 {
+        .Major
+    } else if has_4 && has_5 {
+        .Sus4
+    } else if has_2 && has_5 {
+        .Sus2
+    } else if has_5 {
+        .Power5
+    } else {
+        .Major
+    }
+
+    let nlen = write_chord_label_fixed(root_pc, qual, use_flats, mut name_buf)
+    (true, root_pc, qual, nlen)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sort_pitches_unique_i16(mut arr: [i16; 6], cnt: u8) -> u8 {
+    let n = if cnt > 6u8 { 6u64 } else { cnt.to_u64() }
+    if n <= 1u64 {
+        return n.to_u8()
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let key_v = arr[i]
+        let j = i
+        while j > 0u64 && arr[j - 1u64] > key_v {
+            arr[j] = arr[j - 1u64]
+            j -= 1u64
+        }
+        arr[j] = key_v
+        i += 1u64
+    }
+    let w: u64 = 1u64
+    i = 1u64
+    while i < n {
+        if arr[i] != arr[w - 1u64] {
+            arr[w] = arr[i]
+            w += 1u64
+        }
+        i += 1u64
+    }
+    w.to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn make_cand_grip(
+    frets_in: [i32; 6],
+    open: [i32; 6],
+    num_strings: u64,
+    base_cost: i32,
+) -> (bool, CandGrip) {
+    let frets = frets_in
+    let min_f: i32 = 99i32
+    let max_f: i32 = 0i32
+    let top_midi: i32 = 0i32
+    let sounding: u64 = 0u64
+    let primary_s: i32 = -1i32
+    let has_open = false
+
+    let s: u64 = 0u64
+    while s < 6u64 {
+        if s >= num_strings {
+            frets[s] = -1i32
+        } else {
+            let f = frets[s]
+            if f < -1i32 || f > 24i32 {
+                return (false, CandGrip { frets: [-1i32; 6], hand_pos: 1i32, primary_string: 0i32, top_midi: 0i32, unary_cost: INF_COST })
+            }
+            if f >= 0i32 {
+                sounding += 1u64
+                if primary_s < 0i32 {
+                    primary_s = s.to_i32()
+                }
+                let m = open[s] + f
+                if m > top_midi {
+                    top_midi = m
+                }
+                if f == 0i32 {
+                    has_open = true
+                } else {
+                    if f < min_f { min_f = f }
+                    if f > max_f { max_f = f }
+                }
+            }
+        }
+        s += 1u64
+    }
+
+    if sounding == 0u64 {
+        return (false, CandGrip { frets: [-1i32; 6], hand_pos: 1i32, primary_string: 0i32, top_midi: 0i32, unary_cost: INF_COST })
+    }
+    if min_f < 99i32 && (max_f - min_f) > 4i32 {
+        return (false, CandGrip { frets: [-1i32; 6], hand_pos: 1i32, primary_string: 0i32, top_midi: 0i32, unary_cost: INF_COST })
+    }
+
+    let hand_pos: i32 = if min_f < 99i32 {
+        if has_open && max_f <= 4i32 { 1i32 } else { min_f }
+    } else {
+        1i32
+    }
+
+    (true, CandGrip {
+        frets,
+        hand_pos,
+        primary_string: if primary_s >= 0i32 { primary_s } else { 0i32 },
+        top_midi,
+        unary_cost: base_cost,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_unique_cand(
+    mut cands: [CandGrip; 8],
+    cnt: u64,
+    cand: CandGrip,
+) -> u64 {
+    if cnt >= MAX_CANDS {
+        return cnt
+    }
+    let i: u64 = 0u64
+    while i < cnt {
+        let same = true
+        let s: u64 = 0u64
+        while s < 6u64 {
+            if cands[i].frets[s] != cand.frets[s] {
+                same = false
+                break
+            }
+            s += 1u64
+        }
+        if same {
+            if cand.unary_cost < cands[i].unary_cost {
+                cands[i].unary_cost = cand.unary_cost
+            }
+            return cnt
+        }
+        i += 1u64
+    }
+    cands[cnt] = cand
+    cnt + 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn single_note_unary_cost(s: u64, f: i32, num_strings: u64) -> i32 {
+    let fret_cost: i32 = if f == 0i32 {
+        5i32
+    } else if f <= 7i32 {
+        f * 4i32
+    } else if f <= 12i32 {
+        28i32 + (f - 7i32) * 9i32
+    } else {
+        73i32 + (f - 12i32) * 16i32
+    }
+    let str_cost: i32 = if num_strings == 4u64 {
+        (s.to_i32()) * 3i32
+    } else {
+        (s.to_i32()) * 2i32
+    }
+    fret_cost + str_cost
+}
+
+@budget(max_heap_allocs: 0)
+priv fn try_add_shape(
+    mut cands: [CandGrip; 8],
+    cnt: u64,
+    raw_frets: [i32; 6],
+    open: [i32; 6],
+    num_strings: u64,
+    max_notes: u8,
+    cost: i32,
+) -> u64 {
+    let trimmed = trim_grip_to_max_notes(raw_frets, num_strings, max_notes)
+    let g = make_cand_grip(trimmed, open, num_strings, cost)
+    if !g.0 {
+        return cnt
+    }
+    push_unique_cand(mut cands, cnt, g.1)
+}
+
+/// Generate up to `MAX_CANDS` (8) physical fretboard grips for `ev` at `max_notes` difficulty cap.
+@budget(max_heap_allocs: 0)
+pub fn collect_event_candidates(
+    ev: SourceEvent,
+    open: [i32; 6],
+    num_strings: u64,
+    max_notes: u8,
+) -> ([CandGrip; 8], u64)
+    requires num_strings >= 4u64 && num_strings <= 6u64 && max_notes >= 1u8
+    ensures { r => r.1 >= 1u64 && r.1 <= MAX_CANDS }
+{
+    let empty_c = CandGrip {
+        frets: [-1i32; 6],
+        hand_pos: 1i32,
+        primary_string: 0i32,
+        top_midi: 0i32,
+        unary_cost: INF_COST,
+    }
+    let cands: [CandGrip; 8] = [empty_c; 8]
+    let cnt: u64 = 0u64
+    let max_fret: i32 = 22i32
+
+    // 1. Honor explicit valid hint_frets first when provided
+    if ev.has_hint_frets {
+        cnt = try_add_shape(mut cands, cnt, frets_i8_to_i32(ev.hint_frets), open, num_strings, max_notes, 2i32)
+    }
+
+    let want_single = max_notes == 1u8 || (!ev.has_chord_target && ev.pitch_count <= 1u8)
+
+    if want_single {
+        if ev.pitch_count >= 1u8 && ev.pitches[0] >= 0i16 {
+            let lo = open[0]
+            let hi = open[num_strings - 1u64] + max_fret
+            let m = ev.pitches[0].to_i32()
+            while m < lo {
+                m += 12i32
+            }
+            while m > hi {
+                m -= 12i32
+            }
+            let s: u64 = 0u64
+            while s < num_strings {
+                let f = m - open[s]
+                if f >= 0i32 && f <= max_fret {
+                    let fr: [i32; 6] = [-1i32; 6]
+                    fr[s] = f
+                    cnt = try_add_shape(mut cands, cnt, fr, open, num_strings, 1u8, single_note_unary_cost(s, f, num_strings))
+                }
+                s += 1u64
+            }
+        }
+        if cnt == 0u64 {
+            let target_pc: i32 = if ev.has_chord_target {
+                ev.chord_root_pc.to_i32()
+            } else if ev.pitch_count >= 1u8 {
+                ((-ev.pitches[0].to_i32() - 1i32) % 12i32 + 12i32) % 12i32
+            } else {
+                0i32
+            }
+            let s: u64 = 0u64
+            while s < num_strings {
+                let open_pc = ((open[s] % 12i32) + 12i32) % 12i32
+                let f0 = (target_pc - open_pc + 12i32) % 12i32
+                if f0 <= max_fret {
+                    let fr0: [i32; 6] = [-1i32; 6]
+                    fr0[s] = f0
+                    cnt = try_add_shape(mut cands, cnt, fr0, open, num_strings, 1u8, single_note_unary_cost(s, f0, num_strings))
+                }
+                let f1 = f0 + 12i32
+                if f1 <= max_fret && cnt < MAX_CANDS {
+                    let fr1: [i32; 6] = [-1i32; 6]
+                    fr1[s] = f1
+                    cnt = try_add_shape(mut cands, cnt, fr1, open, num_strings, 1u8, single_note_unary_cost(s, f1, num_strings))
+                }
+                s += 1u64
+            }
+        }
+    } else {
+        // Multi-note polyphonic cluster or named chord
+        if ev.pitch_count >= 2u8 {
+            let use_n: u64 = if ev.pitch_count < max_notes { ev.pitch_count.to_u64() } else { max_notes.to_u64() }
+            let lo = open[0]
+            let hi = open[num_strings - 1u64] + max_fret
+            let p0 = ev.pitches[0].to_i32()
+            while p0 < lo { p0 += 12i32 }
+            while p0 > hi { p0 -= 12i32 }
+
+            let s0: u64 = 0u64
+            while s0 < num_strings {
+                let f0 = p0 - open[s0]
+                if f0 >= 0i32 && f0 <= max_fret {
+                    let fr: [i32; 6] = [-1i32; 6]
+                    fr[s0] = f0
+                    let min_pos = if f0 > 0i32 { f0 } else { 99i32 }
+                    let max_pos = if f0 > 0i32 { f0 } else { 0i32 }
+                    let cur_s = s0 + 1u64
+                    let placed: u64 = 1u64
+                    let pi: u64 = 1u64
+                    while pi < use_n && cur_s < num_strings {
+                        let pm = ev.pitches[pi].to_i32()
+                        while pm < open[cur_s] { pm += 12i32 }
+                        let assigned = false
+                        let try_s = cur_s
+                        while try_s < num_strings {
+                            let tf = pm - open[try_s]
+                            if tf >= 0i32 && tf <= max_fret {
+                                let n_min = if tf > 0i32 && tf < min_pos { tf } else { min_pos }
+                                let n_max = if tf > 0i32 && tf > max_pos { tf } else { max_pos }
+                                if n_min >= 99i32 || (n_max - n_min) <= 4i32 {
+                                    fr[try_s] = tf
+                                    min_pos = n_min
+                                    max_pos = n_max
+                                    cur_s = try_s + 1u64
+                                    placed += 1u64
+                                    assigned = true
+                                    break
+                                }
+                            }
+                            try_s += 1u64
+                        }
+                        if !assigned {
+                            break
+                        }
+                        pi += 1u64
+                    }
+                    if placed >= 2u64 {
+                        let anchor = if min_pos < 99i32 { min_pos } else { 0i32 }
+                        let pen = if placed == use_n { 0i32 } else { 18i32 }
+                        cnt = try_add_shape(mut cands, cnt, fr, open, num_strings, max_notes, 8i32 + anchor * 3i32 + pen)
+                    }
+                }
+                s0 += 1u64
+            }
+        }
+
+        if ev.has_chord_target && num_strings == 6u64 {
+            let root = ev.chord_root_pc.to_i32()
+            let q = ev.chord_quality
+            let is_std = open[0] == 40i32 && open[1] == 45i32 && open[2] == 50i32 && open[3] == 55i32 && open[4] == 59i32 && open[5] == 64i32
+            let is_dd = open[0] == 38i32 && open[1] == 45i32 && open[2] == 50i32 && open[3] == 55i32 && open[4] == 59i32 && open[5] == 64i32
+
+            if is_std || is_dd {
+                if root == 0i32 && q == .Major {
+                    cnt = try_add_shape(mut cands, cnt, [-1i32, 3i32, 2i32, 0i32, 1i32, 0i32], open, 6u64, max_notes, 4i32)
+                } else if root == 0i32 && q == .Add9 {
+                    cnt = try_add_shape(mut cands, cnt, [-1i32, 3i32, 2i32, 0i32, 3i32, 0i32], open, 6u64, max_notes, 5i32)
+                } else if root == 2i32 {
+                    let ld = if is_dd { 0i32 } else { -1i32 }
+                    let la = if is_dd { 0i32 } else { -1i32 }
+                    if q == .Major {
+                        cnt = try_add_shape(mut cands, cnt, [ld, la, 0i32, 2i32, 3i32, 2i32], open, 6u64, max_notes, 4i32)
+                    } else if q == .Minor {
+                        cnt = try_add_shape(mut cands, cnt, [ld, la, 0i32, 2i32, 3i32, 1i32], open, 6u64, max_notes, 4i32)
+                    } else if q == .Power5 && is_dd {
+                        cnt = try_add_shape(mut cands, cnt, [0i32, 0i32, 0i32, -1i32, -1i32, -1i32], open, 6u64, max_notes, 2i32)
+                    }
+                } else if root == 4i32 && is_std {
+                    if q == .Major {
+                        cnt = try_add_shape(mut cands, cnt, [0i32, 2i32, 2i32, 1i32, 0i32, 0i32], open, 6u64, max_notes, 4i32)
+                    } else if q == .Minor {
+                        cnt = try_add_shape(mut cands, cnt, [0i32, 2i32, 2i32, 0i32, 0i32, 0i32], open, 6u64, max_notes, 3i32)
+                    } else if q == .Power5 {
+                        cnt = try_add_shape(mut cands, cnt, [0i32, 2i32, 2i32, -1i32, -1i32, -1i32], open, 6u64, max_notes, 3i32)
+                    }
+                } else if root == 7i32 && is_std && q == .Major {
+                    cnt = try_add_shape(mut cands, cnt, [3i32, 2i32, 0i32, 0i32, 3i32, 3i32], open, 6u64, max_notes, 4i32)
+                } else if root == 9i32 {
+                    if q == .Major {
+                        cnt = try_add_shape(mut cands, cnt, [-1i32, 0i32, 2i32, 2i32, 2i32, 0i32], open, 6u64, max_notes, 4i32)
+                    } else if q == .Minor {
+                        cnt = try_add_shape(mut cands, cnt, [-1i32, 0i32, 2i32, 2i32, 1i32, 0i32], open, 6u64, max_notes, 4i32)
+                    } else if q == .Power5 {
+                        cnt = try_add_shape(mut cands, cnt, [-1i32, 0i32, 2i32, 2i32, -1i32, -1i32], open, 6u64, max_notes, 4i32)
+                    }
+                }
+            }
+
+            let s0_pc = ((open[0] % 12i32) + 12i32) % 12i32
+            let f0 = (root - s0_pc + 12i32) % 12i32
+            let interval_01 = open[1] - open[0]
+            if interval_01 == 7i32 {
+                let shape_dd: [i32; 6] = match q {
+                    .Power5 => [f0, f0, f0, -1i32, -1i32, -1i32],
+                    .Minor => [f0, f0, f0, f0 + 2i32, f0 + 3i32, f0 + 1i32],
+                    .Min7 => [f0, f0, f0, f0 + 2i32, f0 + 1i32, f0 + 1i32],
+                    .Sus2 => [f0, f0, f0, f0 + 2i32, f0 + 3i32, f0],
+                    .Sus4 => [f0, f0, f0, f0 + 2i32, f0 + 3i32, f0 + 3i32],
+                    _ => [f0, f0, f0, f0 + 2i32, f0 + 3i32, f0 + 2i32],
+                }
+                cnt = try_add_shape(mut cands, cnt, shape_dd, open, 6u64, max_notes, 8i32 + f0 * 2i32)
+            } else if interval_01 == 5i32 {
+                let shape_e: [i32; 6] = match q {
+                    .Power5 => [f0, f0 + 2i32, f0 + 2i32, -1i32, -1i32, -1i32],
+                    .Minor => [f0, f0 + 2i32, f0 + 2i32, f0, f0, f0],
+                    .Min7 => [f0, f0 + 2i32, f0, f0, f0, f0],
+                    .Maj7 => [f0, -1i32, f0 + 1i32, f0 + 1i32, f0, -1i32],
+                    .Dom7 => [f0, f0 + 2i32, f0, f0 + 1i32, f0, f0],
+                    .Sus4 => [f0, f0 + 2i32, f0 + 2i32, f0 + 2i32, f0, f0],
+                    _ => [f0, f0 + 2i32, f0 + 2i32, f0 + 1i32, f0, f0],
+                }
+                let e_cost = if q == .Power5 { 10i32 + f0 * 3i32 } else { 16i32 + f0 * 3i32 }
+                cnt = try_add_shape(mut cands, cnt, shape_e, open, 6u64, max_notes, e_cost)
+            }
+
+            if (open[2] - open[1]) == 5i32 {
+                let s1_pc = ((open[1] % 12i32) + 12i32) % 12i32
+                let fa = (root - s1_pc + 12i32) % 12i32
+                let shape_a: [i32; 6] = match q {
+                    .Power5 => [-1i32, fa, fa + 2i32, fa + 2i32, -1i32, -1i32],
+                    .Minor => [-1i32, fa, fa + 2i32, fa + 2i32, fa + 1i32, fa],
+                    .Min7 => [-1i32, fa, fa + 2i32, fa, fa + 1i32, fa],
+                    .Maj7 => [-1i32, fa, fa + 2i32, fa + 1i32, fa + 2i32, fa],
+                    .Dom7 => [-1i32, fa, fa + 2i32, fa, fa + 2i32, fa],
+                    .Sus2 => [-1i32, fa, fa + 2i32, fa + 2i32, fa, fa],
+                    .Sus4 => [-1i32, fa, fa + 2i32, fa + 2i32, fa + 3i32, fa],
+                    _ => [-1i32, fa, fa + 2i32, fa + 2i32, fa + 2i32, fa],
+                }
+                let a_cost = if q == .Power5 { 11i32 + fa * 3i32 } else { 17i32 + fa * 3i32 }
+                cnt = try_add_shape(mut cands, cnt, shape_a, open, 6u64, max_notes, a_cost)
+            }
+
+            if (open[3] - open[2]) == 5i32 {
+                let s2_pc = ((open[2] % 12i32) + 12i32) % 12i32
+                let fd = (root - s2_pc + 12i32) % 12i32
+                let shape_d: [i32; 6] = match q {
+                    .Power5 => [-1i32, -1i32, fd, fd + 2i32, fd + 3i32, -1i32],
+                    .Minor => [-1i32, -1i32, fd, fd + 2i32, fd + 3i32, fd + 1i32],
+                    .Min7 => [-1i32, -1i32, fd, fd + 2i32, fd + 1i32, fd + 1i32],
+                    .Maj7 => [-1i32, -1i32, fd, fd + 2i32, fd + 2i32, fd + 2i32],
+                    _ => [-1i32, -1i32, fd, fd + 2i32, fd + 3i32, fd + 2i32],
+                }
+                cnt = try_add_shape(mut cands, cnt, shape_d, open, 6u64, max_notes, 22i32 + fd * 3i32)
+            }
+        }
+    }
+
+    if cnt == 0u64 {
+        let fb_pc: i32 = if ev.has_chord_target {
+            ev.chord_root_pc.to_i32()
+        } else if ev.pitch_count >= 1u8 && ev.pitches[0] >= 0i16 {
+            ((ev.pitches[0].to_i32() % 12i32) + 12i32) % 12i32
+        } else {
+            0i32
+        }
+        let s0_pc = ((open[0] % 12i32) + 12i32) % 12i32
+        let f_fb = (fb_pc - s0_pc + 12i32) % 12i32
+        let fr_fb: [i32; 6] = [-1i32, -1i32, -1i32, -1i32, -1i32, -1i32]
+        fr_fb[0] = f_fb
+        cands[0] = CandGrip {
+            frets: fr_fb,
+            hand_pos: if f_fb > 0i32 { f_fb } else { 1i32 },
+            primary_string: 0i32,
+            top_midi: open[0] + f_fb,
+            unary_cost: 20i32,
+        }
+        cnt = 1u64
+    }
+
+    (cands, cnt)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn grip_transition_cost(prev_hand: i32, prev_str: i32, prev_top: i32, cur: CandGrip) -> i32 {
+    let shift = abs_i32(cur.hand_pos - prev_hand)
+    let shift_cost: i32 = if shift <= 1i32 {
+        shift * 8i32
+    } else if shift <= 3i32 {
+        8i32 + (shift - 1i32) * 14i32
+    } else {
+        36i32 + (shift - 3i32) * 30i32
+    }
+    let ds = abs_i32(cur.primary_string - prev_str)
+    let skip_cost: i32 = if ds <= 1i32 {
+        ds * 4i32
+    } else {
+        4i32 + (ds - 1i32) * 20i32
+    }
+    let vl = if prev_top > 0i32 && cur.top_midi > 0i32 {
+        let dm = abs_i32(cur.top_midi - prev_top)
+        if dm <= 5i32 { 0i32 } else { (dm - 5i32) * 2i32 }
+    } else {
+        0i32
+    }
+    shift_cost + skip_cost + vl
+}
+
+/// Assign ergonomic finger numbers `0..4` (`0` = muted/open, `1` = index .. `4` = pinky)
+/// for a solved chord or single-note grip.
+@budget(max_heap_allocs: 0)
+pub fn assign_grip_fingers(
+    frets: [i32; 6],
+    num_strings: u64,
+    box_fret: i32,
+) -> [i32; 6]
+    requires num_strings >= 4u64 && num_strings <= 6u64
+{
+    let fingers: [i32; 6] = [0i32; 6]
+    let pos_cnt: u64 = 0u64
+    let open_cnt: u64 = 0u64
+    let min_f: i32 = 99i32
+    let max_f: i32 = 0i32
+
+    let s: u64 = 0u64
+    while s < num_strings {
+        let f = frets[s]
+        if f == 0i32 {
+            open_cnt += 1u64
+        } else if f > 0i32 {
+            pos_cnt += 1u64
+            if f < min_f { min_f = f }
+            if f > max_f { max_f = f }
+        }
+        s += 1u64
+    }
+
+    if pos_cnt == 0u64 {
+        return fingers
+    }
+
+    if pos_cnt == 1u64 && open_cnt == 0u64 {
+        let anchor = if box_fret >= 1i32 { box_fret } else { min_f }
+        s = 0u64
+        while s < num_strings {
+            if frets[s] > 0i32 {
+                let off = clamp_i32(frets[s] - anchor, 0i32, 3i32)
+                fingers[s] = 1i32 + off
+            }
+            s += 1u64
+        }
+        return fingers
+    }
+
+    if num_strings == 6u64
+        && frets[0] > 0i32
+        && frets[1] == frets[0]
+        && frets[2] == frets[0]
+        && frets[3] < 0i32
+        && frets[4] < 0i32
+        && frets[5] < 0i32
+    {
+        return [1i32, 1i32, 1i32, 0i32, 0i32, 0i32]
+    }
+
+    if num_strings == 6u64
+        && frets[0] > 0i32
+        && frets[1] == frets[0] + 2i32
+        && frets[2] == frets[0] + 2i32
+        && frets[3] < 0i32
+        && frets[4] < 0i32
+        && frets[5] < 0i32
+    {
+        return [1i32, 3i32, 4i32, 0i32, 0i32, 0i32]
+    }
+
+    if num_strings == 6u64
+        && frets[0] < 0i32
+        && frets[1] > 0i32
+        && frets[2] == frets[1] + 2i32
+        && frets[3] == frets[1] + 2i32
+        && frets[4] < 0i32
+        && frets[5] < 0i32
+    {
+        return [0i32, 1i32, 3i32, 4i32, 0i32, 0i32]
+    }
+
+    let min_cnt: u64 = 0u64
+    s = 0u64
+    while s < num_strings {
+        if frets[s] == min_f {
+            min_cnt += 1u64
+        }
+        s += 1u64
+    }
+
+    if open_cnt > 0u64 && max_f <= 3i32 {
+        let used_f2 = false
+        let used_f3 = false
+        s = 0u64
+        while s < num_strings {
+            let f = frets[s]
+            if f == 1i32 {
+                fingers[s] = 1i32
+            } else if f == 2i32 {
+                if !used_f2 {
+                    fingers[s] = 2i32
+                    used_f2 = true
+                } else if !used_f3 {
+                    fingers[s] = 3i32
+                    used_f3 = true
+                } else {
+                    fingers[s] = 4i32
+                }
+            } else if f == 3i32 {
+                if !used_f3 {
+                    fingers[s] = 3i32
+                    used_f3 = true
+                } else {
+                    fingers[s] = 4i32
+                }
+            }
+            s += 1u64
+        }
+        return fingers
+    }
+
+    let next_high_finger: i32 = 2i32
+    let has_mid = false
+    s = 0u64
+    while s < num_strings {
+        if frets[s] == min_f + 1i32 {
+            has_mid = true
+        }
+        s += 1u64
+    }
+    if has_mid {
+        next_high_finger = 3i32
+    } else if min_cnt <= 1u64 {
+        next_high_finger = 3i32
+    }
+
+    s = 0u64
+    while s < num_strings {
+        let f = frets[s]
+        if f == min_f {
+            fingers[s] = 1i32
+        } else if f == min_f + 1i32 {
+            fingers[s] = 2i32
+        } else if f >= min_f + 2i32 {
+            fingers[s] = clamp_i32(next_high_finger, 2i32, 4i32)
+            if next_high_finger < 4i32 {
+                next_high_finger += 1i32
+            }
+        }
+        s += 1u64
+    }
+    fingers
+}
+
+/// Core `@budget(max_heap_allocs: 0)` Viterbi DP window solver over `events[offset .. offset + win_len]`.
+@budget(max_heap_allocs: 0)
+pub fn solve_viterbi_window(
+    events: [SourceEvent; 256],
+    offset: u64,
+    win_len: u64,
+    open: [i32; 6],
+    num_strings: u64,
+    max_notes: u8,
+    has_prev: bool,
+    init_hand_pos: i32,
+    init_string: i32,
+    init_top_midi: i32,
+    mut solved_out: [SolvedEvent; 256],
+) -> (i32, i32, i32, i32)
+    requires win_len > 0u64 && win_len <= MAX_DP_WINDOW && offset + win_len <= MAX_SOURCE_EVENTS && num_strings >= 4u64 && num_strings <= 6u64
+{
+    let empty_c = CandGrip {
+        frets: [-1i32; 6],
+        hand_pos: 1i32,
+        primary_string: 0i32,
+        top_midi: 0i32,
+        unary_cost: INF_COST,
+    }
+    let all_cands: [CandGrip; 512] = [empty_c; 512]
+    let cand_counts: [u64; 64] = [0u64; 64]
+    let dp_cost: [i32; 512] = [INF_COST; 512]
+    let dp_prev: [i8; 512] = [-1i8; 512]
+
+    let t: u64 = 0u64
+    while t < win_len {
+        let ev = events[offset + t]
+        let gathered = collect_event_candidates(ev, open, num_strings, max_notes)
+        let cands = gathered.0
+        let c_cnt = gathered.1
+        cand_counts[t] = c_cnt
+        let base_idx = t * MAX_CANDS
+
+        let c: u64 = 0u64
+        while c < c_cnt {
+            let g = cands[c]
+            all_cands[base_idx + c] = g
+            if t == 0u64 {
+                let trans0 = if has_prev {
+                    grip_transition_cost(init_hand_pos, init_string, init_top_midi, g)
+                } else {
+                    0i32
+                }
+                dp_cost[base_idx + c] = g.unary_cost + trans0
+                dp_prev[base_idx + c] = -1i8
+            } else {
+                let prev_base = (t - 1u64) * MAX_CANDS
+                let prev_cnt = cand_counts[t - 1u64]
+                let best = INF_COST
+                let best_p: i8 = 0i8
+                let p: u64 = 0u64
+                while p < prev_cnt {
+                    let prev_cost = dp_cost[prev_base + p]
+                    if prev_cost < INF_COST {
+                        let pg = all_cands[prev_base + p]
+                        let tot = prev_cost + g.unary_cost + grip_transition_cost(pg.hand_pos, pg.primary_string, pg.top_midi, g)
+                        if tot < best {
+                            best = tot
+                            best_p = p.to_i8()
+                        }
+                    }
+                    p += 1u64
+                }
+                dp_cost[base_idx + c] = best
+                dp_prev[base_idx + c] = best_p
+            }
+            c += 1u64
+        }
+        t += 1u64
+    }
+
+    let last_base = (win_len - 1u64) * MAX_CANDS
+    let last_cnt = cand_counts[win_len - 1u64]
+    let best_end_cost = INF_COST
+    let best_end_c: u64 = 0u64
+    let c: u64 = 0u64
+    while c < last_cnt {
+        if dp_cost[last_base + c] < best_end_cost {
+            best_end_cost = dp_cost[last_base + c]
+            best_end_c = c
+        }
+        c += 1u64
+    }
+
+    let cur_c = best_end_c
+    let step = win_len
+    while step > 0u64 {
+        let idx = step - 1u64
+        let flat = idx * MAX_CANDS + cur_c
+        let g = all_cands[flat]
+        let src_ev = events[offset + idx]
+
+        let pitches_out: [i16; 6] = [0i16; 6]
+        let p_cnt: u8 = 0u8
+        let s: u64 = 0u64
+        while s < num_strings {
+            if g.frets[s] >= 0i32 {
+                pitches_out[p_cnt.to_u64()] = clamp_i32(open[s] + g.frets[s], 0i32, 127i32).to_i16()
+                p_cnt += 1u8
+            }
+            s += 1u64
+        }
+        let is_ch = p_cnt >= 2u8
+
+        solved_out[offset + idx] = SolvedEvent {
+            beat: src_ev.beat,
+            dur: src_ev.dur,
+            pitches: pitches_out,
+            bend_cents: src_ev.bend_cents,
+            chord_name_buf: src_ev.chord_name_buf,
+            frets: frets_i32_to_i8(g.frets),
+            fingers: fingers_i32_to_u8(assign_grip_fingers(g.frets, num_strings, g.hand_pos)),
+            is_chord: is_ch,
+            chord_name_len: if is_ch || src_ev.chord_name_len > 0u8 { src_ev.chord_name_len } else { 0u8 },
+            pitch_count: p_cnt,
+            hand_pos: clamp_i32(g.hand_pos, 0i32, 24i32).to_i8(),
+            primary_string: clamp_i32(g.primary_string, 0i32, 5i32).to_i8(),
+            tech: src_ev.tech,
+            has_explicit_tech: src_ev.has_explicit_tech,
+            slide_to_fret: src_ev.slide_to_fret,
+            vel: src_ev.vel,
+        }
+
+        if idx > 0u64 {
+            let prev_c = dp_prev[flat]
+            cur_c = if prev_c >= 0i8 { prev_c.to_u64() } else { 0u64 }
+        }
+        step -= 1u64
+    }
+
+    let last_ev = solved_out[offset + win_len - 1u64]
+    let last_top = if last_ev.pitch_count > 0u8 {
+        last_ev.pitches[(last_ev.pitch_count - 1u8).to_u64()].to_i32()
+    } else {
+        0i32
+    }
+    (best_end_cost, last_ev.hand_pos.to_i32(), last_ev.primary_string.to_i32(), last_top)
+}
+
+/// Infer idiomatic playing techniques (`hammer_on`, `pull_off`, `slide`, `palm_mute`, `vibrato`),
+/// group events into 4-fret `hand_boxes`, and align single-note finger numbers with the enclosing box.
+@budget(max_heap_allocs: 0)
+pub fn finalize_techniques_and_boxes(
+    mut solved: [SolvedEvent; 256],
+    count: u64,
+    num_strings: u64,
+    difficulty: i32,
+    mut boxes_out: [HandBox; 128],
+) -> u64
+    requires count <= MAX_SOURCE_EVENTS && num_strings >= 4u64 && num_strings <= 6u64 && difficulty >= 1i32 && difficulty <= 5i32
+{
+    if count == 0u64 {
+        return 0u64
+    }
+
+    if difficulty >= 3i32 {
+        let legato_run: u64 = 0u64
+        let i: u64 = 0u64
+        while i < count {
+            if !solved[i].has_explicit_tech && solved[i].tech == .Normal {
+                if i > 0u64 && !solved[i].is_chord && !solved[i - 1u64].is_chord {
+                    let s_cur = solved[i].primary_string.to_u64()
+                    let s_prev = solved[i - 1u64].primary_string.to_u64()
+                    if s_cur == s_prev && s_cur < num_strings {
+                        let f_prev = solved[i - 1u64].frets[s_prev].to_i32()
+                        let f_cur = solved[i].frets[s_cur].to_i32()
+                        let connected = (solved[i - 1u64].beat + solved[i - 1u64].dur) >= (solved[i].beat - 0.08)
+                        let df = f_cur - f_prev
+                        let adf = abs_i32(df)
+                        if connected && f_prev >= 0i32 && f_cur >= 0i32 {
+                            if difficulty >= 4i32 && adf >= 1i32 && adf <= 2i32 && solved[i - 1u64].dur <= 0.75 && legato_run < 2u64 {
+                                solved[i].tech = if df > 0i32 { .HammerOn } else { .PullOff }
+                                legato_run += 1u64
+                            } else if adf >= 3i32 && adf <= 5i32 && f_prev > 0i32 && f_cur > 0i32 && !solved[i - 1u64].has_explicit_tech && solved[i - 1u64].tech == .Normal {
+                                solved[i - 1u64].tech = .Slide
+                                solved[i - 1u64].slide_to_fret = clamp_i32(f_cur, -1i32, 24i32).to_i8()
+                                legato_run = 0u64
+                            } else {
+                                legato_run = 0u64
+                            }
+                        } else {
+                            legato_run = 0u64
+                        }
+                    } else {
+                        legato_run = 0u64
+                    }
+                }
+
+                if solved[i].tech == .Normal && solved[i].primary_string <= 1i8 && solved[i].dur <= 0.5 && solved[i].vel < 108u8 {
+                    let s0 = solved[i].primary_string.to_u64()
+                    if s0 < num_strings && solved[i].frets[s0] >= 0i8 && solved[i].frets[s0] <= 5i8 {
+                        let same_next = i + 1u64 < count
+                            && solved[i + 1u64].primary_string == solved[i].primary_string
+                            && solved[i + 1u64].frets[s0] == solved[i].frets[s0]
+                            && (solved[i + 1u64].beat - solved[i].beat) <= 0.55
+                        let same_prev = i > 0u64
+                            && solved[i - 1u64].primary_string == solved[i].primary_string
+                            && solved[i - 1u64].frets[s0] == solved[i].frets[s0]
+                            && (solved[i].beat - solved[i - 1u64].beat) <= 0.55
+                        if same_next || same_prev {
+                            solved[i].tech = .PalmMute
+                        }
+                    }
+                }
+
+                if difficulty >= 4i32
+                    && solved[i].tech == .Normal
+                    && !solved[i].is_chord
+                    && solved[i].dur >= 2.0
+                    && solved[i].hand_pos >= 2i8
+                {
+                    let s0 = solved[i].primary_string.to_u64()
+                    if s0 < num_strings && solved[i].frets[s0] > 0i8 {
+                        solved[i].tech = .Vibrato
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    let box_cnt: u64 = 0u64
+    let cur_min_f: i32 = 0i32
+    let cur_max_f: i32 = 0i32
+    let has_box = false
+    let box_start_x100: i64 = 0i64
+    let box_end_x100: i64 = 0i64
+
+    let i: u64 = 0u64
+    while i < count {
+        let ev_min: i32 = 99i32
+        let ev_max: i32 = 0i32
+        let s: u64 = 0u64
+        while s < num_strings {
+            let f = solved[i].frets[s].to_i32()
+            if f > 0i32 {
+                if f < ev_min { ev_min = f }
+                if f > ev_max { ev_max = f }
+            }
+            s += 1u64
+        }
+
+        let ev_start_x100 = round_even_i64(solved[i].beat * 100.0)
+        let ev_end_x100 = round_even_i64((solved[i].beat + solved[i].dur) * 100.0)
+
+        if !has_box {
+            has_box = true
+            box_start_x100 = ev_start_x100
+            box_end_x100 = ev_end_x100
+            if ev_min < 99i32 {
+                cur_min_f = ev_min
+                cur_max_f = ev_max
+            } else {
+                cur_min_f = 1i32
+                cur_max_f = 1i32
+            }
+        } else if ev_min >= 99i32 {
+            if ev_end_x100 > box_end_x100 {
+                box_end_x100 = ev_end_x100
+            }
+        } else {
+            let cand_min = if ev_min < cur_min_f { ev_min } else { cur_min_f }
+            let cand_max = if ev_max > cur_max_f { ev_max } else { cur_max_f }
+            if (cand_max - cand_min) <= 3i32 {
+                cur_min_f = cand_min
+                cur_max_f = cand_max
+                if ev_end_x100 > box_end_x100 {
+                    box_end_x100 = ev_end_x100
+                }
+            } else {
+                if box_cnt < MAX_HAND_BOXES {
+                    let bf = if cur_min_f >= 1i32 { cur_min_f } else { 1i32 }
+                    let sp = if (cur_max_f - bf + 1i32) > 4i32 { cur_max_f - bf + 1i32 } else { 4i32 }
+                    let close_end = if ev_start_x100 > box_end_x100 { box_end_x100 } else { ev_start_x100 }
+                    boxes_out[box_cnt] = HandBox {
+                        start_beat_x100: box_start_x100,
+                        end_beat_x100: if close_end > box_start_x100 { close_end } else { box_end_x100 },
+                        fret: bf,
+                        span: sp,
+                    }
+                    box_cnt += 1u64
+                }
+                box_start_x100 = ev_start_x100
+                box_end_x100 = ev_end_x100
+                cur_min_f = ev_min
+                cur_max_f = ev_max
+            }
+        }
+        i += 1u64
+    }
+
+    if has_box && box_cnt < MAX_HAND_BOXES {
+        let bf = if cur_min_f >= 1i32 { cur_min_f } else { 1i32 }
+        let sp = if (cur_max_f - bf + 1i32) > 4i32 { cur_max_f - bf + 1i32 } else { 4i32 }
+        boxes_out[box_cnt] = HandBox {
+            start_beat_x100: box_start_x100,
+            end_beat_x100: if box_end_x100 > box_start_x100 { box_end_x100 } else { box_start_x100 + 100i64 },
+            fret: bf,
+            span: sp,
+        }
+        box_cnt += 1u64
+    }
+
+    let b_idx: u64 = 0u64
+    i = 0u64
+    while i < count {
+        let bt_x100 = round_even_i64(solved[i].beat * 100.0)
+        while b_idx + 1u64 < box_cnt && bt_x100 >= boxes_out[b_idx + 1u64].start_beat_x100 {
+            b_idx += 1u64
+        }
+        let bf = if box_cnt > 0u64 { boxes_out[b_idx].fret } else { solved[i].hand_pos.to_i32() }
+        if !solved[i].is_chord {
+            solved[i].fingers = fingers_i32_to_u8(assign_grip_fingers(frets_i8_to_i32(solved[i].frets), num_strings, bf))
+        }
+        i += 1u64
+    }
+
+    box_cnt
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sort_source_events(mut evs: [SourceEvent; 256], count: u64) {
+    if count <= 1u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < count {
+        let key_ev = evs[i]
+        let j = i
+        while j > 0u64 && evs[j - 1u64].beat > key_ev.beat {
+            evs[j] = evs[j - 1u64]
+            j -= 1u64
+        }
+        evs[j] = key_ev
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn merge_simultaneous_notes(
+    mut evs: [SourceEvent; 256],
+    count: u64,
+    use_flats: bool,
+) -> u64 {
+    if count <= 1u64 {
+        return count
+    }
+    sort_source_events(mut evs, count)
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        if w > 0u64
+            && !evs[w - 1u64].has_chord_target
+            && !evs[i].has_chord_target
+            && !evs[w - 1u64].has_hint_frets
+            && !evs[i].has_hint_frets
+            && abs_f64(evs[i].beat - evs[w - 1u64].beat) <= 0.03
+        {
+            let cur_n = evs[w - 1u64].pitch_count
+            let k: u64 = 0u64
+            while k < evs[i].pitch_count.to_u64() && cur_n < 6u8 {
+                evs[w - 1u64].pitches[cur_n.to_u64()] = evs[i].pitches[k]
+                cur_n += 1u8
+                k += 1u64
+            }
+            evs[w - 1u64].pitch_count = sort_pitches_unique_i16(mut evs[w - 1u64].pitches, cur_n)
+            if evs[i].dur > evs[w - 1u64].dur {
+                evs[w - 1u64].dur = evs[i].dur
+            }
+        } else {
+            evs[w] = evs[i]
+            w += 1u64
+        }
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < w {
+        if evs[i].pitch_count >= 2u8 && !evs[i].has_chord_target {
+            let nb: [u8; 12] = [0u8; 12]
+            let inf = infer_chord_from_pitches(evs[i].pitches, evs[i].pitch_count, use_flats, mut nb)
+            if inf.0 {
+                evs[i].has_chord_target = true
+                evs[i].chord_root_pc = inf.1
+                evs[i].chord_quality = inf.2
+                if evs[i].chord_name_len == 0u8 {
+                    evs[i].chord_name_buf = nb
+                    evs[i].chord_name_len = inf.3
+                }
+            }
+        }
+        i += 1u64
+    }
+    w
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_int_array_up_to_6(raw: [u8], mut out: [i32; 6]) -> u64 {
+    let b = trim_bounds(raw)
+    if b.0 >= b.1 {
+        return 0u64
+    }
+    let s = raw[b.0..b.1]
+    let p: u64 = 0u64
+    if s[p] != '[' {
+        return 0u64
+    }
+    p = skip_ws(s, p + 1u64)
+    let cnt: u64 = 0u64
+    while p < s.len() && s[p] != ']' && cnt < 6u64 {
+        let it = json_scan_value(s, p)
+        if !it.4 { break }
+        out[cnt] = parse_i64_bytes(s[it.0..it.1], 0i64).to_i32()
+        cnt += 1u64
+        p = skip_ws(s, it.2)
+        if p < s.len() && s[p] == ',' {
+            p = skip_ws(s, p + 1u64)
+        }
+    }
+    cnt
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_pitches_i16_up_to_6(raw: [u8], mut out: [i16; 6]) -> u8 {
+    let tmp: [i32; 6] = [0i32; 6]
+    let n = parse_int_array_up_to_6(raw, mut tmp)
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = clamp_i32(tmp[i], -32i32, 127i32).to_i16()
+        i += 1u64
+    }
+    sort_pitches_unique_i16(mut out, n.to_u8())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_bar_token(raw: [u8]) -> (bool, i32) {
+    let b = trim_bounds(raw)
+    if b.0 >= b.1 {
+        return (false, 1i32)
+    }
+    let s = raw[b.0..b.1]
+    let start: u64 = if s[0] == 'B' || s[0] == 'b' { 1u64 } else { 0u64 }
+    if start >= s.len() {
+        return (false, 1i32)
+    }
+    let v = parse_i64_bytes(s[start..s.len()], -1i64)
+    if v < 1i64 {
+        return (false, 1i32)
+    }
+    (true, v.to_i32())
+}
+
+/// Compile a JSON request into a `nova.riff.chart.v1` JSON document inside `out`.
+/// Returns `true` on valid compilation, `false` on malformed request JSON.
+pub fn compile_chart_json(req_raw: [u8], mut out: std.bytes.Bytes) -> bool {
+    let tb = trim_bounds(req_raw)
+    if tb.0 >= tb.1 {
+        return false
+    }
+    let req = req_raw[tb.0..tb.1]
+    if req[0] != '{' {
+        return false
+    }
+
+    let title_buf: [u8; 96] = [0u8; 96]
+    let title_f = json_find_field(req, b"title")
+    let title_len: u64 = if title_f.0 && title_f.3 {
+        unescape_into_fixed(req[title_f.1..title_f.2], mut title_buf)
+    } else {
+        unescape_into_fixed(b"NOVA Riff Chart", mut title_buf)
+    }
+
+    let inst_f = json_find_field(req, b"instrument")
+    let kind_f = json_find_field(req, b"kind")
+    let inst_raw: [u8] = if inst_f.0 {
+        req[inst_f.1..inst_f.2]
+    } else if kind_f.0 {
+        req[kind_f.1..kind_f.2]
+    } else {
+        b""
+    }
+
+    let strings_f = json_get_i64(req, b"strings", 0i64)
+    let tun_f = json_find_field(req, b"tuning")
+
+    let inst: InstrumentKind = if contains_ci(inst_raw, b"bass") || (strings_f.0 && strings_f.1 == 4i64) {
+        .Bass
+    } else {
+        .Guitar
+    }
+
+    let tuning: [i32; 6] = if inst == .Bass { BASS_STD_TUNING } else { GUITAR_STD_TUNING }
+    if tun_f.0 {
+        let t_slice = req[tun_f.1..tun_f.2]
+        if tun_f.3 {
+            if eq_ci(t_slice, b"eadg") {
+                inst = .Bass
+                tuning = BASS_STD_TUNING
+            } else if eq_ci(t_slice, b"dadg") {
+                inst = .Bass
+                tuning = BASS_DROPD_TUNING
+            } else if eq_ci(t_slice, b"dadgbe") {
+                inst = .Guitar
+                tuning = GUITAR_DROPD_TUNING
+            } else if eq_ci(t_slice, b"eadgbe") {
+                inst = .Guitar
+                tuning = GUITAR_STD_TUNING
+            } else if contains_ci(t_slice, b"drop") {
+                tuning = if inst == .Bass { BASS_DROPD_TUNING } else { GUITAR_DROPD_TUNING }
+            } else {
+                tuning = if inst == .Bass { BASS_STD_TUNING } else { GUITAR_STD_TUNING }
+            }
+        } else {
+            let parsed_t: [i32; 6] = [0i32; 6]
+            let tn = parse_int_array_up_to_6(t_slice, mut parsed_t)
+            if tn == 4u64 {
+                inst = .Bass
+                tuning = parsed_t
+            } else if tn == 6u64 {
+                inst = .Guitar
+                tuning = parsed_t
+            }
+        }
+    }
+
+    let num_strings: u64 = if inst == .Bass { 4u64 } else { 6u64 }
+
+    let bpm = clamp_f64(json_get_f64(req, b"bpm", 120.0).1, 20.0, 300.0)
+    let beats_per_bar = clamp_i32(json_get_i64(req, b"beats_per_bar", 4i64).1.to_i32(), 1i32, 16i32)
+
+    let key_buf: [u8; 16] = [0u8; 16]
+    let kf = json_find_field(req, b"key")
+    let key_len: u64 = if kf.0 && kf.3 && kf.2 > kf.1 {
+        unescape_into_fixed(req[kf.1..kf.2], mut key_buf)
+    } else {
+        unescape_into_fixed(b"C", mut key_buf)
+    }
+    let key_info = parse_key_info(key_buf[0u64..key_len])
+
+    let difficulty = clamp_i32(json_get_i64(req, b"difficulty", 5i64).1.to_i32(), 1i32, 5i32)
+    let speed_pct = clamp_i32(json_get_i64(req, b"speed_pct", 100i64).1.to_i32(), 25i32, 125i32)
+
+    let start_f = json_get_f64(req, b"start_beat", 0.0)
+    let end_f = json_get_f64(req, b"end_beat", 0.0)
+    let start_beat = if start_f.0 && start_f.1 >= 0.0 { start_f.1 } else { 0.0 }
+
+    let raw_events: [SourceEvent; 256] = [default_SourceEvent(); 256]
+    let raw_cnt: u64 = 0u64
+
+    let notes_f = json_find_field(req, b"notes")
+    let chords_f = json_find_field(req, b"chords")
+    let events_f = json_find_field(req, b"events")
+
+    if notes_f.0 {
+        let arr = req[notes_f.1..notes_f.2]
+        let p = skip_ws(arr, 0u64)
+        if p < arr.len() && arr[p] == '[' {
+            p = skip_ws(arr, p + 1u64)
+            let seq_idx: u64 = 0u64
+            while p < arr.len() && arr[p] != ']' && raw_cnt < MAX_SOURCE_EVENTS {
+                let it = json_scan_value(arr, p)
+                if !it.4 { break }
+                let n_slice = arr[it.0..it.1]
+                let ev = default_SourceEvent()
+
+                if it.3 {
+                    let nt = parse_note_token_bytes(n_slice)
+                    if nt.0 {
+                        ev.beat = start_beat + seq_idx.to_f64() * 1.0
+                        ev.dur = 1.0
+                        let pv = if nt.2 >= 0i32 { nt.2 } else { -1i32 - nt.1.to_i32() }
+                        ev.pitches[0] = pv.to_i16()
+                        ev.pitch_count = 1u8
+                        raw_events[raw_cnt] = ev
+                        raw_cnt += 1u64
+                    }
+                } else if !n_slice.is_empty() && n_slice[0] == '{' {
+                    let bt1 = json_get_f64(n_slice, b"beat", -1.0)
+                    let bt2 = json_get_f64(n_slice, b"start", -1.0)
+                    let bt3 = json_get_f64(n_slice, b"time", -1.0)
+                    let bar_f = json_find_field(n_slice, b"bar")
+                    ev.beat = if bt1.0 {
+                        bt1.1
+                    } else if bt2.0 {
+                        bt2.1
+                    } else if bt3.0 {
+                        bt3.1
+                    } else if bar_f.0 {
+                        let pb = parse_bar_token(n_slice[bar_f.1..bar_f.2])
+                        start_beat + ((pb.1 - 1i32).to_f64() * beats_per_bar.to_f64())
+                    } else {
+                        start_beat + seq_idx.to_f64()
+                    }
+                    if ev.beat < 0.0 { ev.beat = 0.0 }
+
+                    let du1 = json_get_f64(n_slice, b"dur", -1.0)
+                    let du2 = json_get_f64(n_slice, b"duration", -1.0)
+                    let du3 = json_get_f64(n_slice, b"len", -1.0)
+                    ev.dur = if du1.0 && du1.1 > 0.0 {
+                        du1.1
+                    } else if du2.0 && du2.1 > 0.0 {
+                        du2.1
+                    } else if du3.0 && du3.1 > 0.0 {
+                        du3.1
+                    } else if bar_f.0 && !bt1.0 {
+                        beats_per_bar.to_f64()
+                    } else {
+                        1.0
+                    }
+
+                    let v1 = json_get_i64(n_slice, b"vel", -1i64)
+                    let v2 = json_get_i64(n_slice, b"velocity", 100i64)
+                    let vel_i = if v1.0 { v1.1 } else { v2.1 }
+                    ev.vel = clamp_i32(vel_i.to_i32(), 1i32, 127i32).to_u8()
+
+                    let sf = json_get_i64(n_slice, b"string", -1i64)
+                    let ff = json_get_i64(n_slice, b"fret", -1i64)
+                    if sf.0 && ff.0 && sf.1 >= 0i64 && sf.1 < num_strings.to_i64() && ff.1 >= 0i64 && ff.1 <= 24i64 {
+                        let s_idx = sf.1.to_u64()
+                        ev.hint_frets[s_idx] = ff.1.to_i8()
+                        ev.has_hint_frets = true
+                        ev.pitches[0] = clamp_i32(tuning[s_idx] + ff.1.to_i32(), 0i32, 127i32).to_i16()
+                        ev.pitch_count = 1u8
+                    }
+
+                    if ev.pitch_count == 0u8 {
+                        let pf = json_find_field(n_slice, b"pitches")
+                        if pf.0 {
+                            ev.pitch_count = parse_pitches_i16_up_to_6(n_slice[pf.1..pf.2], mut ev.pitches)
+                        } else {
+                            let p1 = json_get_i64(n_slice, b"pitch", -999i64)
+                            let p2 = json_get_i64(n_slice, b"midi", -999i64)
+                            let p3 = json_get_i64(n_slice, b"key", -999i64)
+                            let nf = json_find_field(n_slice, b"note")
+                            if p1.0 && p1.1 >= 0i64 {
+                                ev.pitches[0] = clamp_i32(p1.1.to_i32(), 0i32, 127i32).to_i16()
+                                ev.pitch_count = 1u8
+                            } else if p2.0 && p2.1 >= 0i64 {
+                                ev.pitches[0] = clamp_i32(p2.1.to_i32(), 0i32, 127i32).to_i16()
+                                ev.pitch_count = 1u8
+                            } else if p3.0 && p3.1 >= 0i64 {
+                                ev.pitches[0] = clamp_i32(p3.1.to_i32(), 0i32, 127i32).to_i16()
+                                ev.pitch_count = 1u8
+                            } else if nf.0 {
+                                if nf.3 {
+                                    let nt = parse_note_token_bytes(n_slice[nf.1..nf.2])
+                                    if nt.0 {
+                                        let pv = if nt.2 >= 0i32 { nt.2 } else { -1i32 - nt.1.to_i32() }
+                                        ev.pitches[0] = pv.to_i16()
+                                        ev.pitch_count = 1u8
+                                    }
+                                } else {
+                                    let nv = parse_i64_bytes(n_slice[nf.1..nf.2], -1i64)
+                                    if nv >= 0i64 {
+                                        ev.pitches[0] = clamp_i32(nv.to_i32(), 0i32, 127i32).to_i16()
+                                        ev.pitch_count = 1u8
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let tf = json_find_field(n_slice, b"tech")
+                    if tf.0 {
+                        let pt = parse_tech_bytes(n_slice[tf.1..tf.2])
+                        if pt.0 {
+                            ev.tech = pt.1
+                            ev.has_explicit_tech = true
+                        }
+                    }
+                    let pm_b = json_get_bool(n_slice, b"palm_mute", false)
+                    if pm_b.0 && pm_b.1 && !ev.has_explicit_tech {
+                        ev.tech = .PalmMute
+                        ev.has_explicit_tech = true
+                    }
+                    let bc_f = json_get_i64(n_slice, b"bend_cents", 0i64)
+                    if bc_f.0 && bc_f.1 > 0i64 {
+                        ev.bend_cents = clamp_i32(bc_f.1.to_i32(), 0i32, 400i32).to_i16()
+                        ev.tech = .Bend
+                        ev.has_explicit_tech = true
+                    }
+                    let sl_f = json_get_i64(n_slice, b"slide_to_fret", -1i64)
+                    if sl_f.0 && sl_f.1 >= 0i64 {
+                        ev.slide_to_fret = clamp_i32(sl_f.1.to_i32(), 0i32, 24i32).to_i8()
+                        ev.tech = .Slide
+                        ev.has_explicit_tech = true
+                    }
+
+                    if ev.pitch_count > 0u8 || ev.has_hint_frets {
+                        raw_events[raw_cnt] = ev
+                        raw_cnt += 1u64
+                    }
+                }
+                seq_idx += 1u64
+                p = skip_ws(arr, it.2)
+                if p < arr.len() && arr[p] == ',' {
+                    p = skip_ws(arr, p + 1u64)
+                }
+            }
+        }
+        raw_cnt = merge_simultaneous_notes(mut raw_events, raw_cnt, key_info.use_flats)
+    }
+
+    if chords_f.0 {
+        let arr = req[chords_f.1..chords_f.2]
+        let p = skip_ws(arr, 0u64)
+        let chord_step = json_get_f64(req, b"chord_beats", beats_per_bar.to_f64()).1
+        let eff_step = if chord_step > 0.0 { chord_step } else { beats_per_bar.to_f64() }
+        if p < arr.len() && arr[p] == '[' {
+            p = skip_ws(arr, p + 1u64)
+            let c_idx: u64 = 0u64
+            while p < arr.len() && arr[p] != ']' && raw_cnt < MAX_SOURCE_EVENTS {
+                let it = json_scan_value(arr, p)
+                if !it.4 { break }
+                let c_slice = arr[it.0..it.1]
+                let ev = default_SourceEvent()
+                if it.3 {
+                    let cs = parse_chord_symbol_bytes(c_slice)
+                    if cs.0 {
+                        ev.beat = start_beat + c_idx.to_f64() * eff_step
+                        ev.dur = eff_step
+                        ev.has_chord_target = true
+                        ev.chord_root_pc = cs.1
+                        ev.chord_quality = cs.2
+                        ev.chord_name_len = unescape_into_fixed(c_slice, mut ev.chord_name_buf).to_u8()
+                        raw_events[raw_cnt] = ev
+                        raw_cnt += 1u64
+                    }
+                } else if !c_slice.is_empty() && c_slice[0] == '{' {
+                    let nf1 = json_find_field(c_slice, b"chord_name")
+                    let nf2 = json_find_field(c_slice, b"chord")
+                    let nf3 = json_find_field(c_slice, b"name")
+                    let nf = if nf1.0 { nf1 } else if nf2.0 { nf2 } else { nf3 }
+
+                    let bt1 = json_get_f64(c_slice, b"beat", -1.0)
+                    let bt2 = json_get_f64(c_slice, b"start", -1.0)
+                    ev.beat = if bt1.0 { bt1.1 } else if bt2.0 { bt2.1 } else { start_beat + c_idx.to_f64() * eff_step }
+                    if ev.beat < 0.0 { ev.beat = 0.0 }
+
+                    let du1 = json_get_f64(c_slice, b"dur", -1.0)
+                    let du2 = json_get_f64(c_slice, b"duration", eff_step)
+                    ev.dur = if du1.0 && du1.1 > 0.0 { du1.1 } else if du2.1 > 0.0 { du2.1 } else { eff_step }
+
+                    let pf = json_find_field(c_slice, b"pitches")
+                    if pf.0 {
+                        ev.pitch_count = parse_pitches_i16_up_to_6(c_slice[pf.1..pf.2], mut ev.pitches)
+                    }
+
+                    if nf.0 {
+                        let sym = c_slice[nf.1..nf.2]
+                        ev.chord_name_len = unescape_into_fixed(sym, mut ev.chord_name_buf).to_u8()
+                        let cs = parse_chord_symbol_bytes(sym)
+                        if cs.0 {
+                            ev.has_chord_target = true
+                            ev.chord_root_pc = cs.1
+                            ev.chord_quality = cs.2
+                        }
+                    } else if ev.pitch_count >= 2u8 {
+                        let nb: [u8; 12] = [0u8; 12]
+                        let inf = infer_chord_from_pitches(ev.pitches, ev.pitch_count, key_info.use_flats, mut nb)
+                        if inf.0 {
+                            ev.has_chord_target = true
+                            ev.chord_root_pc = inf.1
+                            ev.chord_quality = inf.2
+                            ev.chord_name_buf = nb
+                            ev.chord_name_len = inf.3
+                        }
+                    }
+
+                    let tf = json_find_field(c_slice, b"tech")
+                    if tf.0 {
+                        let pt = parse_tech_bytes(c_slice[tf.1..tf.2])
+                        if pt.0 {
+                            ev.tech = pt.1
+                            ev.has_explicit_tech = true
+                        }
+                    }
+
+                    if ev.has_chord_target || ev.pitch_count > 0u8 {
+                        raw_events[raw_cnt] = ev
+                        raw_cnt += 1u64
+                    }
+                }
+                c_idx += 1u64
+                p = skip_ws(arr, it.2)
+                if p < arr.len() && arr[p] == ',' {
+                    p = skip_ws(arr, p + 1u64)
+                }
+            }
+        }
+    }
+
+    if raw_cnt == 0u64 && events_f.0 {
+        let arr = req[events_f.1..events_f.2]
+        let p = skip_ws(arr, 0u64)
+        if p < arr.len() && arr[p] == '[' {
+            p = skip_ws(arr, p + 1u64)
+            while p < arr.len() && arr[p] != ']' && raw_cnt < MAX_SOURCE_EVENTS {
+                let it = json_scan_value(arr, p)
+                if !it.4 { break }
+                let e_slice = arr[it.0..it.1]
+                if !e_slice.is_empty() && e_slice[0] == '{' {
+                    let ev = default_SourceEvent()
+                    ev.beat = clamp_f64(json_get_f64(e_slice, b"beat", 0.0).1, 0.0, 100000.0)
+                    ev.dur = clamp_f64(json_get_f64(e_slice, b"dur", 1.0).1, 0.05, 128.0)
+
+                    let pf = json_find_field(e_slice, b"pitches")
+                    if pf.0 {
+                        ev.pitch_count = parse_pitches_i16_up_to_6(e_slice[pf.1..pf.2], mut ev.pitches)
+                    }
+                    let fr_f = json_find_field(e_slice, b"frets")
+                    if fr_f.0 && !tun_f.0 {
+                        let fa: [i32; 6] = [-1i32; 6]
+                        let fn_cnt = parse_int_array_up_to_6(e_slice[fr_f.1..fr_f.2], mut fa)
+                        if fn_cnt >= num_strings {
+                            ev.hint_frets = frets_i32_to_i8(fa)
+                            ev.has_hint_frets = true
+                        }
+                    }
+                    let cnf = json_find_field(e_slice, b"chord_name")
+                    if cnf.0 && cnf.2 > cnf.1 {
+                        let sym = e_slice[cnf.1..cnf.2]
+                        ev.chord_name_len = unescape_into_fixed(sym, mut ev.chord_name_buf).to_u8()
+                        let cs = parse_chord_symbol_bytes(sym)
+                        if cs.0 {
+                            ev.has_chord_target = true
+                            ev.chord_root_pc = cs.1
+                            ev.chord_quality = cs.2
+                        }
+                    }
+                    let tf = json_find_field(e_slice, b"tech")
+                    if tf.0 {
+                        let pt = parse_tech_bytes(e_slice[tf.1..tf.2])
+                        if pt.0 {
+                            ev.tech = pt.1
+                            ev.has_explicit_tech = true
+                        }
+                    }
+                    ev.bend_cents = clamp_i32(json_get_i64(e_slice, b"bend_cents", 0i64).1.to_i32(), 0i32, 400i32).to_i16()
+                    ev.slide_to_fret = clamp_i32(json_get_i64(e_slice, b"slide_to_fret", -1i64).1.to_i32(), -1i32, 24i32).to_i8()
+                    raw_events[raw_cnt] = ev
+                    raw_cnt += 1u64
+                }
+                p = skip_ws(arr, it.2)
+                if p < arr.len() && arr[p] == ',' {
+                    p = skip_ws(arr, p + 1u64)
+                }
+            }
+        }
+    }
+
+    sort_source_events(mut raw_events, raw_cnt)
+
+    if !start_f.0 && raw_cnt > 0u64 {
+        let min_b = raw_events[0].beat
+        let bpb_f = beats_per_bar.to_f64()
+        start_beat = ((min_b / bpb_f).to_i64().to_f64()) * bpb_f
+    }
+
+    let end_beat: f64 = if end_f.0 && end_f.1 > start_beat {
+        end_f.1
+    } else if raw_cnt > 0u64 {
+        let max_end = start_beat
+        let i: u64 = 0u64
+        while i < raw_cnt {
+            let e = raw_events[i].beat + raw_events[i].dur
+            if e > max_end { max_end = e }
+            i += 1u64
+        }
+        let bpb_f = beats_per_bar.to_f64()
+        let span = max_end - start_beat
+        let bars_n = ((span + bpb_f - 0.001) / bpb_f).to_i64()
+        let eff_bars = if bars_n < 1i64 { 1i64 } else { bars_n }
+        start_beat + eff_bars.to_f64() * bpb_f
+    } else {
+        start_beat + (beats_per_bar * 4i32).to_f64()
+    }
+
+    let scaled_events: [SourceEvent; 256] = [default_SourceEvent(); 256]
+    let scaled_cnt = scale_events_for_difficulty(
+        raw_events,
+        raw_cnt,
+        mut scaled_events,
+        difficulty,
+        inst,
+        start_beat,
+        beats_per_bar,
+    )
+
+    let solved: [SolvedEvent; 256] = [default_SolvedEvent(); 256]
+    let max_notes = max_chord_notes_for_difficulty(difficulty, inst)
+    let win_off: u64 = 0u64
+    let has_prev = false
+    let prev_hand: i32 = 1i32
+    let prev_str: i32 = 0i32
+    let prev_top: i32 = 0i32
+
+    while win_off < scaled_cnt {
+        let rem = scaled_cnt - win_off
+        let wlen = if rem > MAX_DP_WINDOW { MAX_DP_WINDOW } else { rem }
+        let wr = solve_viterbi_window(
+            scaled_events,
+            win_off,
+            wlen,
+            tuning,
+            num_strings,
+            max_notes,
+            has_prev,
+            prev_hand,
+            prev_str,
+            prev_top,
+            mut solved,
+        )
+        has_prev = true
+        prev_hand = wr.1
+        prev_str = wr.2
+        prev_top = wr.3
+        win_off += wlen
+    }
+
+    let hand_boxes: [HandBox; 128] = [HandBox { start_beat_x100: 0i64, end_beat_x100: 0i64, fret: 1i32, span: 4i32 }; 128]
+    let box_cnt = finalize_techniques_and_boxes(
+        mut solved,
+        scaled_cnt,
+        num_strings,
+        difficulty,
+        mut hand_boxes,
+    )
+
+    let default_sec = SectionSpan {
+        name_buf: [0u8; 32],
+        name_len: 0u8,
+        start_beat,
+        end_beat,
+    }
+    let sections: [SectionSpan; 32] = [default_sec; 32]
+    let sec_cnt: u64 = 0u64
+    let sec_f = json_find_field(req, b"sections")
+    if sec_f.0 {
+        let sarr = req[sec_f.1..sec_f.2]
+        let sp = skip_ws(sarr, 0u64)
+        if sp < sarr.len() && sarr[sp] == '[' {
+            sp = skip_ws(sarr, sp + 1u64)
+            while sp < sarr.len() && sarr[sp] != ']' && sec_cnt < MAX_SECTIONS {
+                let si = json_scan_value(sarr, sp)
+                if !si.4 { break }
+                let sobj = sarr[si.0..si.1]
+                if !sobj.is_empty() && sobj[0] == '{' {
+                    let s_span = default_sec
+                    let nf = json_find_field(sobj, b"name")
+                    if nf.0 && nf.3 {
+                        s_span.name_len = unescape_into_fixed(sobj[nf.1..nf.2], mut s_span.name_buf).to_u8()
+                    } else {
+                        s_span.name_len = unescape_into_fixed(b"Section", mut s_span.name_buf).to_u8()
+                    }
+                    s_span.start_beat = json_get_f64(sobj, b"start_beat", start_beat).1
+                    s_span.end_beat = json_get_f64(sobj, b"end_beat", end_beat).1
+                    sections[sec_cnt] = s_span
+                    sec_cnt += 1u64
+                }
+                sp = skip_ws(sarr, si.2)
+                if sp < sarr.len() && sarr[sp] == ',' {
+                    sp = skip_ws(sarr, sp + 1u64)
+                }
+            }
+        }
+    }
+    if sec_cnt == 0u64 {
+        let s0 = default_sec
+        s0.name_len = unescape_into_fixed(b"Main Riff", mut s0.name_buf).to_u8()
+        sections[0] = s0
+        sec_cnt = 1u64
+    }
+
+    let mastery: [MasteryEntry; 64] = [MasteryEntry { bar_num: 0i32, score_bp: 0i32, locked: false }; 64]
+    let mast_cnt: u64 = 0u64
+    let mf = json_find_field(req, b"bar_mastery")
+    if mf.0 {
+        let mobj = req[mf.1..mf.2]
+        let mp = skip_ws(mobj, 0u64)
+        if mp < mobj.len() && mobj[mp] == '{' {
+            mp = skip_ws(mobj, mp + 1u64)
+            while mp < mobj.len() && mobj[mp] != '}' && mast_cnt < MAX_MASTERY_BARS {
+                if mobj[mp] != '"' { break }
+                let ks = json_scan_value(mobj, mp)
+                if !ks.4 { break }
+                let bnum = parse_i64_bytes(mobj[ks.0..ks.1], -1i64).to_i32()
+                mp = skip_ws(mobj, ks.2)
+                if mp >= mobj.len() || mobj[mp] != ':' { break }
+                let vs = json_scan_value(mobj, mp + 1u64)
+                if !vs.4 { break }
+                if bnum >= 0i32 {
+                    let vobj = mobj[vs.0..vs.1]
+                    let sp_f = json_get_f64(vobj, b"score_pct", 0.0)
+                    let sbp = clamp_i32(round_even_i64(sp_f.1 * 100.0).to_i32(), 0i32, 10000i32)
+                    let lck = json_get_bool(vobj, b"locked", sbp >= 9000i32).1
+                    mastery[mast_cnt] = MasteryEntry { bar_num: bnum, score_bp: sbp, locked: lck }
+                    mast_cnt += 1u64
+                }
+                mp = skip_ws(mobj, vs.2)
+                if mp < mobj.len() && mobj[mp] == ',' {
+                    mp = skip_ws(mobj, mp + 1u64)
+                }
+            }
+        }
+    }
+
+    out.push_str("{\"schema\":\"")
+    out.push_str(CHART_SCHEMA)
+    out.push_str("\",\"title\":")
+    push_json_str(mut out, title_buf[0u64..title_len])
+    out.push_str(",\"instrument\":\"")
+    out.push_str(if inst == .Bass { "bass" } else { "guitar" })
+    out.push_str("\",\"strings\":")
+    push_u64(mut out, num_strings)
+    out.push_str(",\"tuning\":[")
+    let s: u64 = 0u64
+    while s < num_strings {
+        if s > 0u64 { out.push_byte(',') }
+        push_i64(mut out, tuning[s].to_i64())
+        s += 1u64
+    }
+    out.push_str("],\"bpm\":")
+    push_f64_dp(mut out, bpm, 2u8)
+    out.push_str(",\"beats_per_bar\":")
+    push_i64(mut out, beats_per_bar.to_i64())
+    out.push_str(",\"key\":")
+    push_json_str(mut out, key_buf[0u64..key_len])
+    out.push_str(",\"difficulty\":")
+    push_i64(mut out, difficulty.to_i64())
+    out.push_str(",\"speed_pct\":")
+    push_i64(mut out, speed_pct.to_i64())
+    out.push_str(",\"start_beat\":")
+    push_f64_dp(mut out, start_beat, 2u8)
+    out.push_str(",\"end_beat\":")
+    push_f64_dp(mut out, end_beat, 2u8)
+
+    out.push_str(",\"sections\":[")
+    let i: u64 = 0u64
+    while i < sec_cnt {
+        if i > 0u64 { out.push_byte(',') }
+        let sec = sections[i]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, sec.name_buf[0u64..sec.name_len.to_u64()])
+        out.push_str(",\"start_beat\":")
+        push_f64_dp(mut out, sec.start_beat, 2u8)
+        out.push_str(",\"end_beat\":")
+        push_f64_dp(mut out, sec.end_beat, 2u8)
+        out.push_byte('}')
+        i += 1u64
+    }
+
+    out.push_str("],\"bar_mastery\":{")
+    i = 0u64
+    while i < mast_cnt {
+        if i > 0u64 { out.push_byte(',') }
+        let m = mastery[i]
+        out.push_byte('"')
+        push_i64(mut out, m.bar_num.to_i64())
+        out.push_str("\":{\"score_pct\":")
+        push_f64_dp(mut out, m.score_bp.to_f64() / 100.0, 2u8)
+        out.push_str(",\"locked\":")
+        out.push_str(if m.locked { "true" } else { "false" })
+        out.push_byte('}')
+        i += 1u64
+    }
+
+    out.push_str("},\"hand_boxes\":[")
+    i = 0u64
+    while i < box_cnt {
+        if i > 0u64 { out.push_byte(',') }
+        let hb = hand_boxes[i]
+        out.push_str("{\"start_beat\":")
+        push_f64_dp(mut out, hb.start_beat_x100.to_f64() / 100.0, 2u8)
+        out.push_str(",\"end_beat\":")
+        push_f64_dp(mut out, hb.end_beat_x100.to_f64() / 100.0, 2u8)
+        out.push_str(",\"fret\":")
+        push_i64(mut out, hb.fret.to_i64())
+        out.push_str(",\"span\":")
+        push_i64(mut out, hb.span.to_i64())
+        out.push_byte('}')
+        i += 1u64
+    }
+
+    out.push_str("],\"events\":[")
+    i = 0u64
+    while i < scaled_cnt {
+        if i > 0u64 { out.push_byte(',') }
+        let ev = solved[i]
+        out.push_str("{\"id\":")
+        push_u64(mut out, i)
+        out.push_str(",\"beat\":")
+        push_f64_dp(mut out, ev.beat, 2u8)
+        out.push_str(",\"dur\":")
+        push_f64_dp(mut out, ev.dur, 2u8)
+        out.push_str(",\"is_chord\":")
+        out.push_str(if ev.is_chord { "true" } else { "false" })
+        out.push_str(",\"chord_name\":")
+        push_json_str(mut out, ev.chord_name_buf[0u64..ev.chord_name_len.to_u64()])
+        out.push_str(",\"frets\":[")
+        s = 0u64
+        while s < num_strings {
+            if s > 0u64 { out.push_byte(',') }
+            push_i64(mut out, ev.frets[s].to_i64())
+            s += 1u64
+        }
+        out.push_str("],\"fingers\":[")
+        s = 0u64
+        while s < num_strings {
+            if s > 0u64 { out.push_byte(',') }
+            push_u64(mut out, ev.fingers[s].to_u64())
+            s += 1u64
+        }
+        out.push_str("],\"pitches\":[")
+        let pi: u64 = 0u64
+        while pi < ev.pitch_count.to_u64() {
+            if pi > 0u64 { out.push_byte(',') }
+            push_i64(mut out, ev.pitches[pi].to_i64())
+            pi += 1u64
+        }
+        out.push_str("],\"tech\":\"")
+        out.push_str(tech_to_str(ev.tech))
+        out.push_str("\",\"bend_cents\":")
+        push_i64(mut out, ev.bend_cents.to_i64())
+        out.push_str(",\"slide_to_fret\":")
+        push_i64(mut out, ev.slide_to_fret.to_i64())
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("]}")
+    true
+}
+
+/// Pure zero-allocation in-process benchmark kernel exercising Viterbi DP (guitar + bass),
+/// difficulty scaling, scalar hit grading, Riff Repeater speed step, and comp winner selection.
+@budget(max_heap_allocs: 0)
+pub fn run_bench_checksum(iters: u64) -> u64 {
+    let evs: [SourceEvent; 256] = [default_SourceEvent(); 256]
+    let chords: [(u8, ChordQuality); 8] = [
+        (5u8, .Power5),
+        (7u8, .Major),
+        (9u8, .Minor),
+        (0u8, .Major),
+        (2u8, .Minor),
+        (10u8, .Major),
+        (5u8, .Major),
+        (0u8, .Power5),
+    ]
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let e = default_SourceEvent()
+        e.beat = k.to_f64() * 2.0
+        e.dur = 2.0
+        e.has_chord_target = true
+        e.chord_root_pc = chords[k].0
+        e.chord_quality = chords[k].1
+        evs[k] = e
+        k += 1u64
+    }
+
+    let scaled: [SourceEvent; 256] = [default_SourceEvent(); 256]
+    let solved: [SolvedEvent; 256] = [default_SolvedEvent(); 256]
+    let cands_row: [CompBarCand; 16] = [
+        CompBarCand { pitch_chord: 92.0, pocket: 88.0, snr: 85.0, boundary_continuity: 90.0, clipped: false };
+        16
+    ]
+    cands_row[1] = CompBarCand { pitch_chord: 98.0, pocket: 95.0, snr: 92.0, boundary_continuity: 94.0, clipped: false }
+    cands_row[2] = CompBarCand { pitch_chord: 99.5, pocket: 97.0, snr: 90.0, boundary_continuity: 90.0, clipped: true }
+
+    let acc: u64 = FNV_OFFSET
+    let it: u64 = 0u64
+    while it < iters {
+        let diff = (1i32 + (it % 5u64).to_i32())
+        let sc_n = scale_events_for_difficulty(evs, 8u64, mut scaled, diff, .Guitar, 0.0, 4i32)
+        let max_n = max_chord_notes_for_difficulty(diff, .Guitar)
+        let tuning = if (it & 1u64) == 0u64 { GUITAR_STD_TUNING } else { GUITAR_DROPD_TUNING }
+        let wr = solve_viterbi_window(scaled, 0u64, sc_n, tuning, 6u64, max_n, false, 1i32, 0i32, 0i32, mut solved)
+        let gh = grade_hit_scalar(41i32, 41i32, 8i32, -6i32, 0i32, 0i32)
+        let rr = compute_riff_repeater_next_speed(80i32, 1i32, 9650i32, 9100i32)
+        let cw = select_comp_bar_winner(cands_row, 3u64)
+        acc = fnv1a_mix(acc, wr.0.to_u64() + gh.to_u64() + rr.0.to_u64() + cw.0)
+        it += 1u64
+    }
+    acc
+}
