@@ -41,6 +41,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -386,12 +387,64 @@ uint32_t readU32LE(const uint8_t in[4]) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Detached highway UI launcher for clap_plugin_gui_t
+// Detached highway UI launcher & lifecycle bridge for clap_plugin_gui_t
 // ---------------------------------------------------------------------------
 
-bool spawnDetachedHighwayApp() noexcept {
+constexpr const char* kHighwayPidFile = "/tmp/nova-riff-app.pid";
+
+pid_t findRunningHighwayPid() noexcept {
+  FILE* fp = std::fopen(kHighwayPidFile, "r");
+  if (!fp) return -1;
+  long raw_pid = -1;
+  const int n = std::fscanf(fp, "%ld", &raw_pid);
+  std::fclose(fp);
+  if (n != 1 || raw_pid <= 1) return -1;
+
+  char comm_path[64];
+  std::snprintf(comm_path, sizeof(comm_path), "/proc/%ld/comm", raw_pid);
+  FILE* cfp = std::fopen(comm_path, "r");
+  if (!cfp) return -1;
+  char comm[64] = {};
+  const bool ok = (std::fgets(comm, sizeof(comm), cfp) != nullptr);
+  std::fclose(cfp);
+  if (!ok || std::strstr(comm, "nova-riff") == nullptr) return -1;
+
+  const pid_t pid = static_cast<pid_t>(raw_pid);
+  return (::kill(pid, 0) == 0) ? pid : -1;
+}
+
+void closeDetachedHighwayApp() noexcept {
+  const pid_t pid = findRunningHighwayPid();
+  if (pid > 1) {
+    (void)::kill(pid, SIGTERM);
+  }
+}
+
+std::string resolveHighwayBinary() {
   const char* env_bin = std::getenv("NOVA_RIFF_APP_BIN");
-  const char* prog = (env_bin && env_bin[0] != '\0') ? env_bin : "nova-riff-app";
+  if (env_bin && env_bin[0] != '\0') return std::string(env_bin);
+
+  const char* home = std::getenv("HOME");
+  if (home && home[0] != '\0') {
+    const std::string candidates[] = {
+      std::string(home) + "/Work/nova/bin/nova-riff-app",
+      std::string(home) + "/.local/bin/nova-riff-app",
+    };
+    for (const auto& c : candidates) {
+      if (::access(c.c_str(), X_OK) == 0) return c;
+    }
+  }
+  return "nova-riff-app";
+}
+
+bool spawnDetachedHighwayApp() noexcept {
+  // Never spawn duplicate floating highway windows if one is already open.
+  if (findRunningHighwayPid() > 1) {
+    return true;
+  }
+
+  const std::string prog_str = resolveHighwayBinary();
+  const char* prog = prog_str.c_str();
 
   const pid_t pid = ::fork();
   if (pid < 0) {
@@ -1047,6 +1100,7 @@ bool CLAP_ABI guiCreate(const clap_plugin_t* plugin, const char* api, bool is_fl
 void CLAP_ABI guiDestroy(const clap_plugin_t* plugin) {
   if (auto* self = asSelf(plugin)) {
     self->gui_created = false;
+    closeDetachedHighwayApp();
   }
 }
 
@@ -1110,6 +1164,7 @@ bool CLAP_ABI guiShow(const clap_plugin_t* plugin) {
 }
 
 bool CLAP_ABI guiHide(const clap_plugin_t* /*plugin*/) {
+  closeDetachedHighwayApp();
   return true;
 }
 

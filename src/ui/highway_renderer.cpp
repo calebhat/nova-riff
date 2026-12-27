@@ -712,13 +712,19 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                   chart.key.c_str(), eff_bpm, sec_name.c_str());
     cv.drawTextCentered(772, 32, 384, meta_buf, theme.fg_primary, 1, true);
 
-    // Right Riff Repeater / Speed / Difficulty / Help Pill (x: 984..1408)
-    cv.fillRoundedRect(984.0f, 20.0f, 424.0f, 36.0f, 9.0f,
+    // Right Riff Repeater / Speed / Difficulty / Help Pill (x: 984..1362)
+    cv.fillRoundedRect(984.0f, 20.0f, 378.0f, 36.0f, 9.0f,
                        theme.bg_panel_elev, theme.accent.withAlpha(140), 1.0f);
     char rr_buf[160];
-    std::snprintf(rr_buf, sizeof(rr_buf), "SPD %d%%  |  DIFF %d/5  |  WAIT:%s  |  [?]",
+    std::snprintf(rr_buf, sizeof(rr_buf), "SPD %d%% | DIFF %d/5 | WAIT:%s | [?]",
                   chart.speed_pct, chart.difficulty, state.wait_for_note ? "ON" : "OFF");
-    cv.drawTextCentered(1196, 32, 408, rr_buf, theme.accent.brighten(1.3f), 1, true);
+    cv.drawTextCentered(1173, 32, 364, rr_buf, theme.accent.brighten(1.3f), 1, true);
+
+    // Top-Right Close Window Button [X] (x: 1370..1410, y: 20..56)
+    cv.fillRoundedRect(1370.0f, 20.0f, 40.0f, 36.0f, 9.0f,
+                       theme.danger.withAlpha(58), theme.danger.withAlpha(200), 1.2f);
+    cv.drawLineAA(1383.0f, 31.0f, 1397.0f, 45.0f, 2.2f, ColorRGBA{248, 250, 252, 245});
+    cv.drawLineAA(1397.0f, 31.0f, 1383.0f, 45.0f, 2.2f, ColorRGBA{248, 250, 252, 245});
 
     // ========================================================================
     // ZONE B: Bar Mastery Strip (y: 72..140, x: 20..1420)

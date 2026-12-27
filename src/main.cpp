@@ -13,18 +13,64 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
 
 using namespace nova_riff;
+
+std::atomic<bool> g_sig_stop{false};
+
+void handleStopSignal(int) noexcept {
+    g_sig_stop.store(true, std::memory_order_relaxed);
+}
+
+constexpr const char* kPidFilePath = "/tmp/nova-riff-app.pid";
+
+bool isCloseButtonCanonical(float cx, float cy) noexcept {
+    return (cx >= 1366.0f && cx <= 1416.0f && cy >= 16.0f && cy <= 60.0f);
+}
+
+SDL_HitTestResult SDLCALL novaRiffHitTest(SDL_Window* win, const SDL_Point* pt, void* /*data*/) {
+    if (!win || !pt) return SDL_HITTEST_NORMAL;
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(win, &ww, &wh);
+    if (ww <= 0 || wh <= 0) return SDL_HITTEST_NORMAL;
+
+    const int edge = 8;
+    const int corner = 16;
+    const bool left = (pt->x < edge);
+    const bool right = (pt->x >= ww - edge);
+    const bool top = (pt->y < edge);
+    const bool bottom = (pt->y >= wh - edge);
+
+    if ((pt->x < corner && pt->y < corner) || (left && top)) return SDL_HITTEST_RESIZE_TOPLEFT;
+    if ((pt->x >= ww - corner && pt->y < corner) || (right && top)) return SDL_HITTEST_RESIZE_TOPRIGHT;
+    if ((pt->x < corner && pt->y >= wh - corner) || (left && bottom)) return SDL_HITTEST_RESIZE_BOTTOMLEFT;
+    if ((pt->x >= ww - corner && pt->y >= wh - corner) || (right && bottom)) return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
+    if (left) return SDL_HITTEST_RESIZE_LEFT;
+    if (right) return SDL_HITTEST_RESIZE_RIGHT;
+    if (top) return SDL_HITTEST_RESIZE_TOP;
+    if (bottom) return SDL_HITTEST_RESIZE_BOTTOM;
+
+    // Canonical 1440x900 mapping for draggable top header bar (excluding [X] close button)
+    const float cx = (static_cast<float>(pt->x) / static_cast<float>(ww)) * 1440.0f;
+    const float cy = (static_cast<float>(pt->y) / static_cast<float>(wh)) * 900.0f;
+    if (cy <= 66.0f && !isCloseButtonCanonical(cx, cy)) {
+        return SDL_HITTEST_DRAGGABLE;
+    }
+    return SDL_HITTEST_NORMAL;
+}
 
 struct CliOptions {
     std::string chart_path;
@@ -483,12 +529,21 @@ int main(int argc, char** argv) {
 
     SDL_Window* win = SDL_CreateWindow(
         "NOVA Riff — 3D Guitar & Bass Highway",
-        1440, 900,
+        1280, 760,
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!win) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
+    }
+    SDL_SetWindowMinimumSize(win, 800, 500);
+    SDL_SetWindowHitTest(win, novaRiffHitTest, nullptr);
+
+    std::signal(SIGTERM, handleStopSignal);
+    std::signal(SIGINT, handleStopSignal);
+    {
+        std::ofstream pf(kPidFilePath, std::ios::trunc);
+        if (pf.is_open()) pf << static_cast<long>(::getpid()) << "\n";
     }
 
     SDL_GLContext gl_ctx = SDL_GL_CreateContext(win);
@@ -579,7 +634,7 @@ int main(int argc, char** argv) {
     double pocket_offset_sum_ms = 0.0;
 
     bool running = true;
-    while (running) {
+    while (running && !g_sig_stop.load(std::memory_order_relaxed)) {
         auto t_now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(t_now - t_prev).count();
         t_prev = t_now;
@@ -632,8 +687,18 @@ int main(int argc, char** argv) {
         // Poll SDL3 events & keyboard shortcuts
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_EVENT_QUIT) {
+            if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
                 running = false;
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                int ww = 1280, wh = 760;
+                SDL_GetWindowSize(win, &ww, &wh);
+                if (ww > 0 && wh > 0) {
+                    const float cx = (ev.button.x / static_cast<float>(ww)) * 1440.0f;
+                    const float cy = (ev.button.y / static_cast<float>(wh)) * 900.0f;
+                    if (isCloseButtonCanonical(cx, cy)) {
+                        running = false;
+                    }
+                }
             } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
                 SDL_Keycode key = ev.key.key;
                 SDL_Keymod mod = ev.key.mod;
@@ -923,6 +988,7 @@ int main(int argc, char** argv) {
 
     pw_capture.stop();
     if (shm) closeRiffShm(shm);
+    ::unlink(kPidFilePath);
     renderer.shutdownOpenGL();
     SDL_GL_DestroyContext(gl_ctx);
     SDL_DestroyWindow(win);
