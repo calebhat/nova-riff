@@ -447,7 +447,53 @@ color6 = "#06b6d4"
     check(step_delta > 0.001 && step_delta <= (6.0 / 60.0) + 1e-5,
           "High-fret solo pans smoothly (clamped <= 6 frets/sec, no snap)");
 
-    std::printf("[PASS] 3. Omarchy theme parser + 1440x900 Rocksmith highway + zero-jump camera\n");
+    // TunerSmoother: kills single-frame octave spikes, averages jitter smoothly, releases cleanly on silence
+    {
+        HighwayRenderer::TunerSmoother smoother;
+        HighwayHudState tst;
+        double now = 0.0;
+        for (int i = 0; i < 15; ++i) {
+            now += 0.016;
+            double jitter = (i % 2 == 0) ? 14.0 : -10.0; // rapid +-12c jitter
+            smoother.update(true, 45, jitter, 0.0, -14.0, 0.016, now, tst);
+        }
+        check(tst.pitch_detected && tst.detected_midi == 45, "TunerSmoother locked onto A2");
+        check(std::fabs(tst.detected_cents - 2.0) < 6.0, "TunerSmoother averages rapid +-12c jitter smoothly");
+
+        // Inject a single-frame +12 semitone harmonic glitch -> must NOT flicker displayed note!
+        now += 0.016;
+        smoother.update(true, 57, 0.0, 0.0, -14.0, 0.016, now, tst);
+        check(tst.detected_midi == 45, "TunerSmoother rejects single-frame octave spike");
+
+        // Silence for > 0.70s -> releases cleanly to NO INPUT
+        for (int i = 0; i < 50; ++i) {
+            now += 0.016;
+            smoother.update(false, 0, 0.0, 0.0, -60.0, 0.016, now, tst);
+        }
+        check(!tst.pitch_detected, "TunerSmoother releases to NO INPUT after silence");
+    }
+
+    // Real-time 1440x900 render performance check (cached backdrop + zero-sqrt scanlines/lines)
+    {
+        std::vector<uint8_t> rgba_bench;
+        // Warm cache once
+        renderer.renderToRgbaBuffer(1440, 900, gtr, st, theme, rgba_bench);
+        auto tb0 = std::chrono::steady_clock::now();
+        constexpr int kBenchFrames = 20;
+        for (int f = 0; f < kBenchFrames; ++f) {
+            st.current_beat = gtr.start_beat + f * 0.08;
+            renderer.renderToRgbaBuffer(1440, 900, gtr, st, theme, rgba_bench);
+        }
+        double avg_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tb0)
+                            .count() /
+                        static_cast<double>(kBenchFrames);
+        std::printf("  1440x900 Software Highway Frame Time: %.2f ms/frame (%.0f FPS headroom)\n",
+                    avg_ms, 1000.0 / std::max(0.01, avg_ms));
+        check(avg_ms < 10.0, "1440x900 highway render stays well under 10 ms/frame");
+    }
+
+    std::printf("[PASS] 3. Omarchy theme parser + 1440x900 Rocksmith highway + zero-jump camera + smoother + perf\n");
 }
 
 // ============================================================================

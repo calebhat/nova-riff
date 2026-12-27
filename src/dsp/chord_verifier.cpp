@@ -660,11 +660,12 @@ struct ChordVerifier::Impl {
         }
         for (size_t t_idx = 0; t_idx < kNumStrumTaus; ++t_idx) {
           const float* atom = getStrumAtom(kCqtMinMidi + m, t_idx);
-          double acc = 0.0;
+          const float* yptr = y_vec.data();
+          float acc = 0.0f;
           for (size_t k = 0; k < kCombVecLen; ++k) {
-            acc += static_cast<double>(atom[k]) * static_cast<double>(y_vec[k]);
+            acc += atom[k] * yptr[k];
           }
-          dot_y[m][t_idx] = acc;
+          dot_y[m][t_idx] = static_cast<double>(acc);
         }
       }
 
@@ -703,14 +704,14 @@ struct ChordVerifier::Impl {
             for (size_t r = 0; r < K; ++r) {
               G[r][r] = 1.0;
               for (size_t c = r + 1; c < K; ++c) {
-                double d = 0.0;
+                float d = 0.0f;
                 const float* ar = atoms[r];
                 const float* ac = atoms[c];
                 for (size_t k = 0; k < kCombVecLen; ++k) {
-                  d += static_cast<double>(ar[k]) * static_cast<double>(ac[k]);
+                  d += ar[k] * ac[k];
                 }
-                G[r][c] = d;
-                G[c][r] = d;
+                G[r][c] = static_cast<double>(d);
+                G[c][r] = static_cast<double>(d);
               }
             }
 
@@ -1269,6 +1270,12 @@ void ChordVerifier::reset() noexcept {
 }
 
 void ChordVerifier::setExpectedChord(const ChordTemplate& chord) noexcept {
+  // Fast no-op when re-primed with the exact same expected chord (prevents wiping lock state!)
+  if (impl_->has_expected && chord.num_notes == impl_->expected.num_notes &&
+      (chord.num_notes == 0 ||
+       std::memcmp(chord.midi_notes, impl_->expected.midi_notes, chord.num_notes) == 0)) {
+    return;
+  }
   impl_->expected = chord;
   impl_->has_expected = (chord.num_notes > 0);
   impl_->buildMistakeNeighbors();
@@ -1323,6 +1330,12 @@ bool ChordVerifier::pushSamples(const float* samples,
   bool updated = false;
   std::array<float, kRefineWin> scratch{};
 
+  // When a large backlog chunk arrives (> 512 samples) without an active onset, cap idle
+  // evaluations to the final window so chord verification NEVER stalls the UI thread.
+  constexpr size_t kIdleHop512 = 1024;   // 21.3 ms idle poll (8x lighter than 128-sample hop!)
+  constexpr size_t kIdleHop2048 = 4096;  // 85.3 ms idle sustain poll
+  const bool large_idle_chunk = (active_onset_sample < 0 && count > kFastWin);
+
   for (size_t i = 0; i < count; ++i) {
     impl_->ring[impl_->ring_write_pos & Impl::kRingMask] = samples[i];
     ++impl_->ring_write_pos;
@@ -1340,7 +1353,9 @@ bool ChordVerifier::pushSamples(const float* samples,
         (!impl_->evaluated_512_since_onset && since_onset >= kPostClickFastTrigger &&
          impl_->ring_write_pos >= kFastWin);
     const bool trigger_hop_512 =
-        (impl_->hop_accum_512 >= kFastHop && impl_->ring_write_pos >= kFastWin &&
+        (!large_idle_chunk || i + 1 == count) &&
+        !impl_->locked_since_onset &&
+        (impl_->hop_accum_512 >= kIdleHop512 && impl_->ring_write_pos >= kFastWin &&
          since_onset < 0);
 
     if (trigger_exact_512 || trigger_hop_512) {
@@ -1349,60 +1364,74 @@ bool ChordVerifier::pushSamples(const float* samples,
       }
       impl_->hop_accum_512 = 0;
       const uint64_t start = impl_->ring_write_pos - kFastWin;
+      double quick_sq = 0.0;
       for (size_t n = 0; n < kFastWin; ++n) {
-        scratch[n] = impl_->ring[(start + n) & Impl::kRingMask];
+        const float s = impl_->ring[(start + n) & Impl::kRingMask];
+        scratch[n] = s;
+        quick_sq += static_cast<double>(s) * static_cast<double>(s);
       }
-      ChordVerifyResult r512 = impl_->evaluateFrame(scratch.data(), kFastWin, false);
-      if (r512.valid) {
-        r512.onset_sample = impl_->tracked_onset_sample;
-        bool just_locked = false;
-        if (r512.matched) {
-          if (!impl_->locked_since_onset) {
-            impl_->locked_since_onset = true;
-            just_locked = true;
-            r512.lock_sample = current_sample;
-            r512.lock_latency_ms =
-                (impl_->tracked_onset_sample >= 0)
-                    ? (static_cast<double>(current_sample - impl_->tracked_onset_sample) * 1000.0 /
-                       impl_->sample_rate)
-                    : (static_cast<double>(kFastWin) * 1000.0 / impl_->sample_rate);
-          } else {
-            r512.lock_sample = impl_->latest.lock_sample;
-            r512.lock_latency_ms = impl_->latest.lock_latency_ms;
+      // Fast RMS gate before heavy comb/Goertzel math (-56.5 dBFS)
+      if (quick_sq >= (1.5e-3 * 1.5e-3) * static_cast<double>(kFastWin)) {
+        ChordVerifyResult r512 = impl_->evaluateFrame(scratch.data(), kFastWin, false);
+        if (r512.valid) {
+          r512.onset_sample = impl_->tracked_onset_sample;
+          bool just_locked = false;
+          if (r512.matched) {
+            if (!impl_->locked_since_onset) {
+              impl_->locked_since_onset = true;
+              just_locked = true;
+              r512.lock_sample = current_sample;
+              r512.lock_latency_ms =
+                  (impl_->tracked_onset_sample >= 0)
+                      ? (static_cast<double>(current_sample - impl_->tracked_onset_sample) * 1000.0 /
+                         impl_->sample_rate)
+                      : (static_cast<double>(kFastWin) * 1000.0 / impl_->sample_rate);
+            } else {
+              r512.lock_sample = impl_->latest.lock_sample;
+              r512.lock_latency_ms = impl_->latest.lock_latency_ms;
+            }
           }
-        }
-        if (just_locked || !impl_->latest.refined_2048 || !impl_->locked_since_onset) {
-          impl_->latest = r512;
-          updated = true;
+          if (just_locked || !impl_->latest.refined_2048 || !impl_->locked_since_onset) {
+            impl_->latest = r512;
+            updated = true;
+          }
         }
       }
     }
 
-    // 2048-sample sustain refiner
-    if (impl_->hop_accum_2048 >= kRefineHop && impl_->ring_write_pos >= kRefineWin &&
+    // 2048-sample sustain refiner (skip redundant refines once locked since onset!)
+    const size_t refine_hop = (since_onset >= 0) ? kRefineHop : kIdleHop2048;
+    const bool need_refine = !impl_->locked_since_onset || !impl_->latest.refined_2048;
+    if (need_refine && (!large_idle_chunk || i + 1 == count) &&
+        impl_->hop_accum_2048 >= refine_hop && impl_->ring_write_pos >= kRefineWin &&
         (since_onset < 0 || since_onset >= static_cast<int64_t>(kRefineWin))) {
       impl_->hop_accum_2048 = 0;
       const uint64_t start = impl_->ring_write_pos - kRefineWin;
+      double quick_sq = 0.0;
       for (size_t n = 0; n < kRefineWin; ++n) {
-        scratch[n] = impl_->ring[(start + n) & Impl::kRingMask];
+        const float s = impl_->ring[(start + n) & Impl::kRingMask];
+        scratch[n] = s;
+        quick_sq += static_cast<double>(s) * static_cast<double>(s);
       }
-      ChordVerifyResult r2048 = impl_->evaluateFrame(scratch.data(), kRefineWin, true);
-      if (r2048.valid) {
-        r2048.onset_sample = impl_->tracked_onset_sample;
-        if (impl_->locked_since_onset) {
-          r2048.lock_sample = impl_->latest.lock_sample;
-          r2048.lock_latency_ms = impl_->latest.lock_latency_ms;
-        } else if (r2048.matched) {
-          impl_->locked_since_onset = true;
-          r2048.lock_sample = current_sample;
-          r2048.lock_latency_ms =
-              (impl_->tracked_onset_sample >= 0)
-                  ? (static_cast<double>(current_sample - impl_->tracked_onset_sample) * 1000.0 /
-                     impl_->sample_rate)
-                  : (static_cast<double>(kRefineWin) * 1000.0 / impl_->sample_rate);
+      if (quick_sq >= (1.5e-3 * 1.5e-3) * static_cast<double>(kRefineWin)) {
+        ChordVerifyResult r2048 = impl_->evaluateFrame(scratch.data(), kRefineWin, true);
+        if (r2048.valid) {
+          r2048.onset_sample = impl_->tracked_onset_sample;
+          if (impl_->locked_since_onset) {
+            r2048.lock_sample = impl_->latest.lock_sample;
+            r2048.lock_latency_ms = impl_->latest.lock_latency_ms;
+          } else if (r2048.matched) {
+            impl_->locked_since_onset = true;
+            r2048.lock_sample = current_sample;
+            r2048.lock_latency_ms =
+                (impl_->tracked_onset_sample >= 0)
+                    ? (static_cast<double>(current_sample - impl_->tracked_onset_sample) * 1000.0 /
+                       impl_->sample_rate)
+                    : (static_cast<double>(kRefineWin) * 1000.0 / impl_->sample_rate);
+          }
+          impl_->latest = r2048;
+          updated = true;
         }
-        impl_->latest = r2048;
-        updated = true;
       }
     }
   }

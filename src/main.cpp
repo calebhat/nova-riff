@@ -375,6 +375,10 @@ HighwayHudState makeShowcasePreviewState(const RiffChart& chart) {
     HighwayHudState st;
     st.current_beat = chart.start_beat;
     st.live_bpm = chart.bpm;
+    st.base_bpm = chart.bpm;
+    st.active_speed_pct = chart.speed_pct;
+    st.practice_mode = (chart.speed_pct <= 96);
+    st.practice_speed_pct = (chart.speed_pct <= 96) ? chart.speed_pct : 75;
     st.loop_start_beat = chart.start_beat;
     st.loop_end_beat = std::min(chart.end_beat, chart.start_beat + static_cast<double>(chart.beats_per_bar * 4));
     if (st.loop_end_beat <= st.loop_start_beat) {
@@ -596,7 +600,11 @@ int main(int argc, char** argv) {
 
     HighwayHudState hud;
     hud.current_beat = chart.start_beat;
-    hud.live_bpm = chart.bpm;
+    hud.base_bpm = (chart.bpm > 1.0) ? chart.bpm : 120.0;
+    hud.live_bpm = hud.base_bpm;
+    hud.active_speed_pct = std::clamp(chart.speed_pct, 25, 125);
+    hud.practice_mode = (hud.active_speed_pct <= 96);
+    hud.practice_speed_pct = hud.practice_mode ? hud.active_speed_pct : 75;
     hud.loop_start_beat = chart.start_beat;
     hud.loop_end_beat = std::min(chart.end_beat, chart.start_beat + static_cast<double>(chart.beats_per_bar * 4));
     if (hud.loop_end_beat <= hud.loop_start_beat) {
@@ -607,7 +615,7 @@ int main(int argc, char** argv) {
     hud.shm_tap_active = false;
     hud.current_pass = 1;
     HighwayRenderer::updateSmoothFretCamera(chart, hud, 0.0, true);
-    reconfigureComper(hud.loop_start_beat, hud.loop_end_beat, chart.bpm);
+    reconfigureComper(hud.loop_start_beat, hud.loop_end_beat, hud.live_bpm);
 
     auto showToast = [&](std::string msg) {
         hud.status_toast = std::move(msg);
@@ -624,6 +632,43 @@ int main(int argc, char** argv) {
             BitwigRpcClient::pushChartToVstSocket(sock_copy, snap_copy, nullptr);
         }).detach();
     };
+
+    double ignore_external_bpm_until_sec = 0.0;
+    bool base_bpm_adopted_from_shm = false;
+    bool wait_paused_bitwig = false;
+
+    auto applySpeedPercent = [&](int new_pct, bool notify_toast) {
+        new_pct = std::clamp(new_pct, 25, 125);
+        hud.active_speed_pct = new_pct;
+        chart.speed_pct = new_pct;
+        hud.practice_mode = (new_pct <= 96);
+        if (hud.practice_mode) {
+            hud.practice_speed_pct = new_pct;
+        }
+        const double ref_bpm = (hud.base_bpm > 1.0) ? hud.base_bpm : chart.bpm;
+        const double scaled_bpm = std::clamp(ref_bpm * (static_cast<double>(new_pct) / 100.0), 20.0, 300.0);
+        hud.live_bpm = scaled_bpm;
+        stretcher.setSpeed(static_cast<float>(new_pct) / 100.0f);
+        comper.setLiveBpm(scaled_bpm);
+        ignore_external_bpm_until_sec = hud.wall_time_sec + 0.70;
+        std::thread([&bitwig_rpc, scaled_bpm]() {
+            bitwig_rpc.setTempo(scaled_bpm, nullptr);
+        }).detach();
+        scheduleChartSaveBack();
+        if (notify_toast) {
+            char tbuf[96];
+            if (hud.practice_mode) {
+                std::snprintf(tbuf, sizeof(tbuf), "PRACTICE MODE: %d%% (%.1f BPM)", new_pct, scaled_bpm);
+            } else {
+                std::snprintf(tbuf, sizeof(tbuf), "FULL SPEED: %d%% (%.1f BPM)", new_pct, scaled_bpm);
+            }
+            showToast(tbuf);
+        }
+    };
+
+    HighwayRenderer::TunerSmoother tuner_smoother;
+    int last_primed_event_id = -999999;
+    bool last_primed_was_chord = false;
 
     std::array<float, 4096> audio_scratch{};
     auto t_boot = std::chrono::steady_clock::now();
@@ -676,6 +721,10 @@ int main(int argc, char** argv) {
                         RiffChart hydrated;
                         if (RiffChart::parseFromJson(new_json, hydrated, nullptr)) {
                             chart = std::move(hydrated);
+                            hud.base_bpm = (chart.bpm > 1.0) ? chart.bpm : hud.base_bpm;
+                            base_bpm_adopted_from_shm = false;
+                            last_primed_event_id = -999999;
+                            dsp.clearExpectedChord();
                             dsp.setInstrumentMode(chart.instrument == "bass" ? InstrumentMode::Bass
                                                                              : InstrumentMode::Guitar);
                             stretcher.setSpeed(static_cast<float>(chart.speed_pct) / 100.0f);
@@ -700,6 +749,36 @@ int main(int argc, char** argv) {
                     const float cy = (ev.button.y / static_cast<float>(wh)) * 900.0f;
                     if (isCloseButtonCanonical(cx, cy)) {
                         running = false;
+                    } else if (HighwayRenderer::PracticeHitboxes::kToggleBtn.contains(cx, cy)) {
+                        if (hud.practice_mode) {
+                            applySpeedPercent(100, true);
+                        } else {
+                            applySpeedPercent(std::clamp(hud.practice_speed_pct, 25, 95), true);
+                        }
+                    } else if (HighwayRenderer::PracticeHitboxes::kSpd50.contains(cx, cy)) {
+                        applySpeedPercent(50, true);
+                    } else if (HighwayRenderer::PracticeHitboxes::kSpd75.contains(cx, cy)) {
+                        applySpeedPercent(75, true);
+                    } else if (HighwayRenderer::PracticeHitboxes::kSpd85.contains(cx, cy)) {
+                        applySpeedPercent(85, true);
+                    } else if (HighwayRenderer::PracticeHitboxes::kSpd100.contains(cx, cy)) {
+                        applySpeedPercent(100, true);
+                    } else if (HighwayRenderer::PracticeHitboxes::kStepDown.contains(cx, cy)) {
+                        applySpeedPercent(hud.active_speed_pct - 5, true);
+                    } else if (HighwayRenderer::PracticeHitboxes::kStepUp.contains(cx, cy)) {
+                        applySpeedPercent(hud.active_speed_pct + 5, true);
+                    } else if (HighwayRenderer::PracticeHitboxes::kWaitBtn.contains(cx, cy)) {
+                        hud.wait_for_note = !hud.wait_for_note;
+                        if (!hud.wait_for_note) {
+                            stretcher.setWaitForNoteFreeze(false);
+                            if (wait_paused_bitwig) {
+                                wait_paused_bitwig = false;
+                                std::thread([&bitwig_rpc]() { bitwig_rpc.setPlaying(true, nullptr); }).detach();
+                            }
+                        }
+                        showToast(hud.wait_for_note ? "WAIT-FOR-NOTE: ON" : "WAIT-FOR-NOTE: OFF");
+                    } else if (HighwayRenderer::PracticeHitboxes::kHelpPill.contains(cx, cy)) {
+                        hud.show_help_overlay = !hud.show_help_overlay;
                     }
                 }
             } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
@@ -721,23 +800,28 @@ int main(int argc, char** argv) {
                         bitwig_rpc.setPlaying(target_play, nullptr);
                     }).detach();
                     showToast(target_play ? "PLAYBACK: PLAYING" : "PLAYBACK: PAUSED");
+                } else if (key == SDLK_P) {
+                    if (hud.practice_mode) {
+                        applySpeedPercent(100, true);
+                    } else {
+                        applySpeedPercent(std::clamp(hud.practice_speed_pct, 25, 95), true);
+                    }
                 } else if (key == SDLK_R) {
                     hud.riff_repeater_on = !hud.riff_repeater_on;
                     showToast(hud.riff_repeater_on ? "RIFF REPEATER: ON" : "RIFF REPEATER: OFF");
                 } else if (key == SDLK_W) {
                     hud.wait_for_note = !hud.wait_for_note;
-                    if (!hud.wait_for_note) stretcher.setWaitForNoteFreeze(false);
+                    if (!hud.wait_for_note) {
+                        stretcher.setWaitForNoteFreeze(false);
+                        if (wait_paused_bitwig) {
+                            wait_paused_bitwig = false;
+                            std::thread([&bitwig_rpc]() { bitwig_rpc.setPlaying(true, nullptr); }).detach();
+                        }
+                    }
                     showToast(hud.wait_for_note ? "WAIT-FOR-NOTE: ON" : "WAIT-FOR-NOTE: OFF");
                 } else if (key == SDLK_LEFTBRACKET || key == SDLK_RIGHTBRACKET) {
                     int delta = (key == SDLK_RIGHTBRACKET) ? 5 : -5;
-                    chart.speed_pct = std::clamp(chart.speed_pct + delta, 25, 125);
-                    stretcher.setSpeed(static_cast<float>(chart.speed_pct) / 100.0f);
-                    double scaled_bpm = chart.bpm * (static_cast<double>(chart.speed_pct) / 100.0);
-                    std::thread([&bitwig_rpc, scaled_bpm]() {
-                        bitwig_rpc.setTempo(scaled_bpm, nullptr);
-                    }).detach();
-                    scheduleChartSaveBack();
-                    showToast("SPEED: " + std::to_string(chart.speed_pct) + "%");
+                    applySpeedPercent(hud.active_speed_pct + delta, true);
                 } else if (key == SDLK_MINUS || key == SDLK_EQUALS) {
                     double shift = static_cast<double>(chart.beats_per_bar * 4) * ((key == SDLK_EQUALS) ? 1.0 : -1.0);
                     double loop_len = std::max(static_cast<double>(chart.beats_per_bar),
@@ -786,14 +870,41 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 1. Transport Sync & Dynamic DAW BPM Override (#1346)
+        // 1. Transport Sync & Bidirectional Dynamic DAW BPM / Practice Mode Sync (#1346)
         TransportSnapshot snap{};
         bool shm_fresh = shm && readTransportSnapshot(shm, snap) && snap.valid && !snap.stale;
+        double raw_peak_dbfs = -60.0;
         if (shm_fresh) {
             hud.shm_tap_active = snap.isTapActive();
             hud.bitwig_connected = true;
-            hud.live_bpm = resolveEffectiveBpm(snap, chart.bpm);
+            double live_daw_bpm = resolveEffectiveBpm(snap, chart.bpm);
+            hud.live_bpm = live_daw_bpm;
             comper.setLiveBpm(hud.live_bpm);
+
+            // On first live Bitwig connection, if chart had generic default 120 BPM, adopt DAW BPM as 100% base
+            if (!base_bpm_adopted_from_shm && live_daw_bpm > 1.0) {
+                base_bpm_adopted_from_shm = true;
+                if (std::fabs(chart.bpm - 120.0) < 0.1 && std::fabs(live_daw_bpm - 120.0) > 1.0 && !hud.practice_mode) {
+                    hud.base_bpm = live_daw_bpm;
+                }
+            }
+
+            // Bidirectional Practice Sync: if Caleb slows down Bitwig's BPM directly, NOVA Riff
+            // automatically tracks the slower speed % and illuminates Practice Mode!
+            if (hud.wall_time_sec >= ignore_external_bpm_until_sec && hud.base_bpm > 1.0) {
+                int live_pct = std::clamp(static_cast<int>(std::llround((live_daw_bpm / hud.base_bpm) * 100.0)), 25, 150);
+                if (live_pct != hud.active_speed_pct) {
+                    hud.active_speed_pct = live_pct;
+                    chart.speed_pct = std::clamp(live_pct, 25, 125);
+                    stretcher.setSpeed(static_cast<float>(live_pct) / 100.0f);
+                    if (live_pct <= 96) {
+                        hud.practice_mode = true;
+                        hud.practice_speed_pct = std::clamp(live_pct, 25, 95);
+                    } else if (live_pct >= 98 && live_pct <= 102) {
+                        hud.practice_mode = false;
+                    }
+                }
+            }
 
             hud.is_playing = snap.isPlaying();
             hud.is_looping = snap.isLooping();
@@ -813,7 +924,7 @@ int main(int argc, char** argv) {
                 hud.audio_source_label = "SHM TAP: Bitwig Live";
             }
             float pk = std::max(1e-5f, snap.input_peak);
-            hud.input_peak_dbfs = 20.0 * std::log10(static_cast<double>(pk));
+            raw_peak_dbfs = 20.0 * std::log10(static_cast<double>(pk));
         } else {
             hud.shm_tap_active = false;
             if (!pw_attempted) {
@@ -824,7 +935,7 @@ int main(int argc, char** argv) {
             hud.audio_source_label = hud.pipewire_active
                                          ? ("PIPEWIRE: " + pw_capture.targetPortName())
                                          : "STANDALONE CLOCK";
-            double standalone_bpm = chart.bpm * (static_cast<double>(chart.speed_pct) / 100.0);
+            double standalone_bpm = hud.base_bpm * (static_cast<double>(hud.active_speed_pct) / 100.0);
             hud.live_bpm = standalone_bpm;
             comper.setLiveBpm(standalone_bpm);
 
@@ -874,7 +985,7 @@ int main(int argc, char** argv) {
         }
         prev_beat = hud.current_beat;
 
-        // Prime expected chord / pitch hint in sub-12ms DSP engine for upcoming event
+        // Prime expected chord / pitch hint ONLY when the active event changes (zero per-frame reset!)
         const RiffEvent* next_ev = nullptr;
         for (const auto& cev : chart.events) {
             if (!cev.judged && std::fabs(cev.beat - hud.current_beat) <= 0.35) {
@@ -883,28 +994,41 @@ int main(int argc, char** argv) {
             }
         }
         if (next_ev) {
-            if (next_ev->is_chord) {
-                int8_t flist[kMaxChordNotes] = {-1, -1, -1, -1, -1, -1};
-                uint8_t tlist[kMaxChordNotes] = {40, 45, 50, 55, 59, 64};
-                for (int s = 0; s < chart.strings && s < static_cast<int>(kMaxChordNotes); ++s) {
-                    flist[s] = static_cast<int8_t>(next_ev->frets[static_cast<size_t>(s)]);
-                    tlist[s] = static_cast<uint8_t>(chart.tuning[static_cast<size_t>(s)]);
-                }
-                dsp.setExpectedChord(ChordTemplate::fromFrets(
-                    next_ev->chord_name.c_str(), flist, tlist, static_cast<size_t>(chart.strings)));
-            } else {
-                dsp.clearExpectedChord();
-                if (!next_ev->pitches.empty()) {
-                    int exp_m = next_ev->pitches[0];
-                    if (chart.instrument == "bass" && exp_m >= 38) exp_m -= 12;
-                    dsp.setAnchorMidiHint(exp_m);
+            if (next_ev->id != last_primed_event_id) {
+                last_primed_event_id = next_ev->id;
+                last_primed_was_chord = next_ev->is_chord;
+                if (next_ev->is_chord) {
+                    int8_t flist[kMaxChordNotes] = {-1, -1, -1, -1, -1, -1};
+                    uint8_t tlist[kMaxChordNotes] = {40, 45, 50, 55, 59, 64};
+                    for (int s = 0; s < chart.strings && s < static_cast<int>(kMaxChordNotes); ++s) {
+                        flist[s] = static_cast<int8_t>(next_ev->frets[static_cast<size_t>(s)]);
+                        tlist[s] = static_cast<uint8_t>(chart.tuning[static_cast<size_t>(s)]);
+                    }
+                    dsp.setExpectedChord(ChordTemplate::fromFrets(
+                        next_ev->chord_name.c_str(), flist, tlist, static_cast<size_t>(chart.strings)));
+                } else {
+                    dsp.clearExpectedChord();
+                    if (!next_ev->pitches.empty()) {
+                        int exp_m = next_ev->pitches[0];
+                        if (chart.instrument == "bass" && exp_m >= 38) exp_m -= 12;
+                        dsp.setAnchorMidiHint(exp_m);
+                    }
                 }
             }
 
-            // Wait-For-Note freeze check in standalone practice mode
-            if (hud.wait_for_note && !shm_fresh && hud.is_playing && hud.current_beat >= next_ev->beat) {
-                stretcher.setWaitForNoteFreeze(true);
+            // Wait-For-Note freeze check (works in both standalone AND Bitwig-synced Practice Mode!)
+            if (hud.wait_for_note && hud.is_playing && hud.current_beat >= next_ev->beat) {
+                if (!shm_fresh) {
+                    stretcher.setWaitForNoteFreeze(true);
+                } else if (!wait_paused_bitwig) {
+                    wait_paused_bitwig = true;
+                    std::thread([&bitwig_rpc]() { bitwig_rpc.setPlaying(false, nullptr); }).detach();
+                }
             }
+        } else if (last_primed_was_chord) {
+            last_primed_event_id = -999999;
+            last_primed_was_chord = false;
+            dsp.clearExpectedChord();
         }
 
         // 2. Drain live DI samples (from SHM ring or PipeWire fallback) -> DSP & LoopComper
@@ -915,26 +1039,38 @@ int main(int argc, char** argv) {
         } else if (hud.pipewire_active) {
             got_samples = pw_capture.drainSamples(audio_scratch.data(), audio_scratch.size());
             float pk = std::max(1e-5f, pw_capture.lastPeakLinear());
-            hud.input_peak_dbfs = 20.0 * std::log10(static_cast<double>(pk));
+            raw_peak_dbfs = 20.0 * std::log10(static_cast<double>(pk));
         }
 
+        bool block_pitched = false;
+        int block_midi = 0;
+        double block_cents = 0.0;
+        double block_bend = 0.0;
+
         if (got_samples > 0) {
-            DspBlockResult dres{};
-            if (shm_fresh) {
-                dsp.processBlockWithShm(shm, chart.bpm, audio_scratch.data(), got_samples,
-                                        snap.host_sample_pos, hud.current_beat, dres);
-            } else {
-                dsp.processBlock(audio_scratch.data(), got_samples, 0, hud.current_beat, hud.live_bpm, dres);
-            }
+            // Capture every single DI sample for gapless LoopComper WAV stitching
             comper.captureBlock(audio_scratch.data(), got_samples, hud.current_beat,
                                 hud.live_bpm, hud.is_playing, hud.is_looping);
 
+            // Bound DSP work per UI frame to the latest <= 1024 samples so a frame hiccup never snowballs
+            const size_t dsp_offset = (got_samples > 1024) ? (got_samples - 1024) : 0;
+            const size_t dsp_count = got_samples - dsp_offset;
+            const float* dsp_ptr = audio_scratch.data() + dsp_offset;
+
+            DspBlockResult dres{};
+            if (shm_fresh) {
+                dsp.processBlockWithShm(shm, hud.live_bpm, dsp_ptr, dsp_count,
+                                        snap.host_sample_pos + static_cast<int64_t>(dsp_offset),
+                                        hud.current_beat, dres);
+            } else {
+                dsp.processBlock(dsp_ptr, dsp_count, 0, hud.current_beat, hud.live_bpm, dres);
+            }
+
             if (dres.pitch.pitched && dres.pitch.midi_note > 0) {
-                hud.pitch_detected = true;
-                hud.detected_midi = dres.pitch.midi_note;
-                hud.detected_note_name = HighwayRenderer::midiToNoteName(dres.pitch.midi_note);
-                hud.detected_cents = dres.pitch.cents_offset;
-                hud.active_bend_cents = std::max(0.0f, dres.pitch.bend_cents_from_anchor);
+                block_pitched = true;
+                block_midi = dres.pitch.midi_note;
+                block_cents = dres.pitch.cents_offset;
+                block_bend = std::max(0.0f, dres.pitch.bend_cents_from_anchor);
             }
 
             if (next_ev && (dres.num_onsets > 0 || dres.pitch.locked || dres.chord.matched)) {
@@ -961,6 +1097,10 @@ int main(int argc, char** argv) {
                     next_ev->last_timing = timing;
                     next_ev->last_offset_ms = err_ms;
                     stretcher.notifyNoteMatched();
+                    if (wait_paused_bitwig) {
+                        wait_paused_bitwig = false;
+                        std::thread([&bitwig_rpc]() { bitwig_rpc.setPlaying(true, nullptr); }).detach();
+                    }
 
                     ++pocket_count;
                     if (std::abs(err_ms) <= 18) ++in_pocket_hits;
@@ -982,6 +1122,10 @@ int main(int argc, char** argv) {
                 }
             }
         }
+
+        // Smooth & average live tuner readout + needle + bend gauge + DI peak every frame
+        tuner_smoother.update(block_pitched, block_midi, block_cents, block_bend,
+                              raw_peak_dbfs, dt, hud.wall_time_sec, hud);
 
         HighwayRenderer::updateSmoothFretCamera(chart, hud, dt, false);
 

@@ -91,6 +91,10 @@ struct HighwayHudState {
 
     // Practice & Riff Repeater controls
     bool riff_repeater_on = true;
+    bool practice_mode = false;
+    double base_bpm = 120.0;        // Original full-speed (100%) song BPM
+    int practice_speed_pct = 75;    // Remembered slower speed when toggling Practice Mode ON
+    int active_speed_pct = 100;     // Live effective speed % (synced bidirectionally with Bitwig BPM)
     bool wait_for_note = false;
     bool recomp_replace_mode = true;
     bool invert_strings = false; // false = Low-E top (Rocksmith), true = Low-E bottom (Tab)
@@ -166,6 +170,172 @@ public:
                                        double dt_sec,
                                        bool snap = false);
 
+    // Canonical 1440x900 UI button hitbox descriptor (shared by renderer & mouse handler)
+    struct UiRect {
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        constexpr bool contains(float px, float py) const noexcept {
+            return px >= x && px <= (x + w) && py >= y && py <= (y + h);
+        }
+    };
+
+    struct PracticeHitboxes {
+        static constexpr UiRect kToggleBtn{1324.0f, 704.0f, 84.0f, 26.0f};
+        static constexpr UiRect kSpd50{1184.0f, 764.0f, 52.0f, 28.0f};
+        static constexpr UiRect kSpd75{1240.0f, 764.0f, 52.0f, 28.0f};
+        static constexpr UiRect kSpd85{1296.0f, 764.0f, 52.0f, 28.0f};
+        static constexpr UiRect kSpd100{1352.0f, 764.0f, 56.0f, 28.0f};
+        static constexpr UiRect kStepDown{1184.0f, 798.0f, 56.0f, 28.0f};
+        static constexpr UiRect kStepUp{1244.0f, 798.0f, 56.0f, 28.0f};
+        static constexpr UiRect kWaitBtn{1304.0f, 798.0f, 104.0f, 28.0f};
+        static constexpr UiRect kHelpPill{984.0f, 20.0f, 378.0f, 36.0f};
+    };
+
+    // Studio-grade smoothed tuner & pitch averaging filter (keeps DSP sub-12ms while
+    // making the live tuner readout, needle, and bend meter calm and readable).
+    struct TunerSmoother {
+        static constexpr size_t kMedWindow = 7;
+        std::array<double, kMedWindow> ring{};
+        size_t ring_count = 0;
+        size_t ring_idx = 0;
+
+        bool has_lock = false;
+        double smooth_midi = 40.0;
+        int displayed_midi = 40;
+        int pending_midi = -1;
+        double pending_sec = 0.0;
+        double last_pitched_sec = -10.0;
+        double smooth_bend_cents = 0.0;
+        double smooth_peak_dbfs = -60.0;
+
+        void reset() noexcept {
+            ring_count = 0;
+            ring_idx = 0;
+            has_lock = false;
+            pending_midi = -1;
+            pending_sec = 0.0;
+            last_pitched_sec = -10.0;
+            smooth_bend_cents = 0.0;
+        }
+
+        // Feed raw instantaneous DSP detection + frame dt -> writes averaged values to HUD
+        void update(bool pitched,
+                    int raw_midi,
+                    double raw_cents,
+                    double raw_bend_cents,
+                    double raw_peak_dbfs,
+                    double dt_sec,
+                    double now_sec,
+                    HighwayHudState& hud) {
+            const double dt = std::clamp(dt_sec, 0.001, 0.1);
+
+            // Smooth peak meter: instant attack, 200ms smooth release
+            if (raw_peak_dbfs > smooth_peak_dbfs) {
+                smooth_peak_dbfs = raw_peak_dbfs;
+            } else {
+                const double a_pk = 1.0 - std::exp(-dt / 0.20);
+                smooth_peak_dbfs += (raw_peak_dbfs - smooth_peak_dbfs) * a_pk;
+            }
+            hud.input_peak_dbfs = smooth_peak_dbfs;
+
+            if (pitched && raw_midi > 0) {
+                const double cont_midi = static_cast<double>(raw_midi) + std::clamp(raw_cents, -50.0, 50.0) / 100.0;
+                ring[ring_idx] = cont_midi;
+                ring_idx = (ring_idx + 1) % kMedWindow;
+                if (ring_count < kMedWindow) ++ring_count;
+
+                // 7-sample trimmed mean (drop min & max outliers, average middle samples):
+                // kills single-frame octave/harmonic spikes AND genuinely averages jitter!
+                double sorted[kMedWindow];
+                const size_t cnt = std::min(ring_count, kMedWindow);
+                for (size_t i = 0; i < cnt; ++i) sorted[i] = ring[i];
+                for (size_t i = 1; i < cnt; ++i) {
+                    double key = sorted[i];
+                    size_t j = i;
+                    while (j > 0 && sorted[j - 1] > key) {
+                        sorted[j] = sorted[j - 1];
+                        --j;
+                    }
+                    sorted[j] = key;
+                }
+                double avg_midi = sorted[cnt / 2];
+                if (cnt >= 5) {
+                    double sum = 0.0;
+                    for (size_t i = 1; i + 1 < cnt; ++i) sum += sorted[i];
+                    avg_midi = sum / static_cast<double>(cnt - 2);
+                } else if (cnt >= 3) {
+                    avg_midi = sorted[cnt / 2];
+                }
+
+                const double jump = std::fabs(avg_midi - smooth_midi);
+                if (!has_lock) {
+                    smooth_midi = avg_midi;
+                    displayed_midi = static_cast<int>(std::llround(avg_midi));
+                    has_lock = true;
+                    pending_midi = -1;
+                    pending_sec = 0.0;
+                } else if (jump >= 1.5) {
+                    // Deliberate new fret/string jump: settle cleanly with ~75ms smoothing
+                    const double a_jump = 1.0 - std::exp(-dt / 0.075);
+                    smooth_midi += (avg_midi - smooth_midi) * a_jump;
+                } else {
+                    // Fine tuning stability: ~220ms EMA averages vibrato/jitter into a rock-steady needle
+                    const double a_fine = 1.0 - std::exp(-dt / 0.22);
+                    smooth_midi += (avg_midi - smooth_midi) * a_fine;
+                }
+
+                // Note-name hysteresis + dwell prevents rapid flickering at +/-50c boundaries
+                const int cand_midi = static_cast<int>(std::llround(smooth_midi));
+                const double dist_from_disp = std::fabs(smooth_midi - static_cast<double>(displayed_midi));
+                if (cand_midi != displayed_midi) {
+                    const double required_dwell = (std::abs(cand_midi - displayed_midi) >= 2) ? 0.065 : 0.12;
+                    if (dist_from_disp >= 0.58 || std::abs(cand_midi - displayed_midi) >= 2) {
+                        if (pending_midi == cand_midi) {
+                            pending_sec += dt;
+                        } else {
+                            pending_midi = cand_midi;
+                            pending_sec = dt;
+                        }
+                        if (pending_sec >= required_dwell) {
+                            displayed_midi = cand_midi;
+                            pending_midi = -1;
+                            pending_sec = 0.0;
+                        }
+                    }
+                } else {
+                    pending_midi = -1;
+                    pending_sec = 0.0;
+                }
+
+                last_pitched_sec = now_sec;
+                const double a_bend = 1.0 - std::exp(-dt / 0.085);
+                smooth_bend_cents += (std::max(0.0, raw_bend_cents) - smooth_bend_cents) * a_bend;
+
+                hud.pitch_detected = true;
+                hud.detected_midi = displayed_midi;
+                hud.detected_note_name = HighwayRenderer::midiToNoteName(displayed_midi);
+                hud.detected_cents = std::clamp((smooth_midi - static_cast<double>(displayed_midi)) * 100.0, -50.0, 50.0);
+                hud.active_bend_cents = smooth_bend_cents;
+            } else {
+                // Smoothly decay bend and hold note briefly before releasing to NO INPUT
+                const double a_rel = 1.0 - std::exp(-dt / 0.14);
+                smooth_bend_cents *= (1.0 - a_rel);
+                hud.active_bend_cents = (smooth_bend_cents < 1.0) ? 0.0 : smooth_bend_cents;
+                if (has_lock && (now_sec - last_pitched_sec) > 0.65) {
+                    has_lock = false;
+                    ring_count = 0;
+                    ring_idx = 0;
+                    pending_midi = -1;
+                    pending_sec = 0.0;
+                    hud.pitch_detected = false;
+                    hud.detected_cents = 0.0;
+                }
+            }
+        }
+    };
+
 private:
     bool gl_initialized_ = false;
     unsigned int gl_program_ = 0;
@@ -175,6 +345,11 @@ private:
     int gl_tex_w_ = 0;
     int gl_tex_h_ = 0;
     std::vector<uint8_t> frame_rgba_;
+
+    // Cached 1440x900 static studio backdrop (saves ~1.9M per-pixel ops every frame!)
+    std::vector<uint8_t> bg_cache_rgba_;
+    int64_t bg_cache_theme_mtime_ = -1;
+    uint32_t bg_cache_theme_sig_ = 0;
 };
 
 // ============================================================================
