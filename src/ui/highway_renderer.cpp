@@ -222,11 +222,25 @@ const Glyph8x12& getGlyph(char ch) {
     return kFont[uc - 32];
 }
 
-// Replace non-ASCII punctuation (like em-dash) with clean ASCII equivalents before glyph lookup
+// Replace non-ASCII punctuation (like em-dash) and literal u2014/u2013 escapes with clean ASCII
 std::string sanitizeAsciiText(std::string_view sv) {
     std::string out;
     out.reserve(sv.size());
     for (size_t i = 0; i < sv.size(); ++i) {
+        if (sv[i] == '\\' && i + 5 < sv.size() && sv[i + 1] == 'u' &&
+            sv[i + 2] == '2' && sv[i + 3] == '0' && sv[i + 4] == '1' &&
+            (sv[i + 5] == '3' || sv[i + 5] == '4')) {
+            out.push_back('-');
+            i += 5;
+            continue;
+        }
+        if (sv[i] == 'u' && i + 4 < sv.size() &&
+            sv[i + 1] == '2' && sv[i + 2] == '0' && sv[i + 3] == '1' &&
+            (sv[i + 4] == '3' || sv[i + 4] == '4')) {
+            out.push_back('-');
+            i += 4;
+            continue;
+        }
         unsigned char c = static_cast<unsigned char>(sv[i]);
         if (c >= 32 && c <= 126) {
             out.push_back(static_cast<char>(c));
@@ -544,20 +558,71 @@ struct Canvas {
         drawLineAA(cx - sz * 0.45f, cy + sz * 0.05f, cx - sz * 0.10f, cy + sz * 0.40f, 2.2f, col);
         drawLineAA(cx - sz * 0.10f, cy + sz * 0.40f, cx + sz * 0.50f, cy - sz * 0.35f, 2.2f, col);
     }
+
+    void fillCircleAA(float cx, float cy, float radius, ColorRGBA fill,
+                      ColorRGBA border = {0, 0, 0, 0}, float border_w = 0.0f) {
+        if (radius <= 0.5f) return;
+        int xa = std::max(0, static_cast<int>(std::floor(cx - radius - border_w - 1.5f)));
+        int xb = std::min(w - 1, static_cast<int>(std::ceil(cx + radius + border_w + 1.5f)));
+        int ya = std::max(0, static_cast<int>(std::floor(cy - radius - border_w - 1.5f)));
+        int yb = std::min(h - 1, static_cast<int>(std::ceil(cy + radius + border_w + 1.5f)));
+        for (int py_i = ya; py_i <= yb; ++py_i) {
+            float dy = (py_i + 0.5f) - cy;
+            for (int px_i = xa; px_i <= xb; ++px_i) {
+                float dx = (px_i + 0.5f) - cx;
+                float d = std::sqrt(dx * dx + dy * dy) - radius;
+                if (d >= 0.75f) continue;
+                float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+                if (fill.a > 0) {
+                    blendPixel(px_i, py_i, fill.withAlpha(static_cast<uint8_t>(fill.a * cov)));
+                }
+                if (border_w > 0.05f && border.a > 0) {
+                    float bd = std::fabs(d + 0.5f * border_w) - 0.5f * border_w;
+                    if (bd < 0.75f) {
+                        float bcov = std::clamp(0.5f - bd, 0.0f, 1.0f);
+                        blendPixel(px_i, py_i, border.withAlpha(static_cast<uint8_t>(border.a * bcov)));
+                    }
+                }
+            }
+        }
+    }
+
+    void drawDashedLineAA(float x0, float y0, float x1, float y1, float thickness,
+                          ColorRGBA col, float dash_len = 8.0f, float gap_len = 5.0f) {
+        float dx = x1 - x0;
+        float dy = y1 - y0;
+        float dist = std::sqrt(dx * dx + dy * dy);
+        if (dist < 1.0f) return;
+        float ux = dx / dist;
+        float uy = dy / dist;
+        float step = std::max(2.0f, dash_len + gap_len);
+        for (float t = 0.0f; t < dist; t += step) {
+            float t1 = std::min(dist, t + dash_len);
+            drawLineAA(x0 + ux * t, y0 + uy * t, x0 + ux * t1, y0 + uy * t1, thickness, col);
+        }
+    }
+
+    void drawDashedRectAA(float x, float y, float rw, float rh, float thickness,
+                          ColorRGBA col, float dash_len = 7.0f, float gap_len = 5.0f) {
+        drawDashedLineAA(x, y, x + rw, y, thickness, col, dash_len, gap_len);
+        drawDashedLineAA(x + rw, y, x + rw, y + rh, thickness, col, dash_len, gap_len);
+        drawDashedLineAA(x + rw, y + rh, x, y + rh, thickness, col, dash_len, gap_len);
+        drawDashedLineAA(x, y + rh, x, y, thickness, col, dash_len, gap_len);
+    }
 };
 
 // ============================================================================
-// 3D Perspective Highway Camera & Coordinate Projector
+// 3D Perspective Highway Camera & Coordinate Projector (Continuous Zero-Jump)
 // ============================================================================
 struct HighwayProjector {
     float cx = 720.0f;
     float y_front = 796.0f;
     float y_far = 216.0f;
-    float half_w_front = 388.0f; // 12 fret columns -> ~64.6 px per fret at z=0
+    float half_w_front = 412.0f; // 15 frets -> ~54.9 px per fret at z=0, clear of side panels
     float z_max = 8.0f;          // 8 beats (2 bars) lookahead
     float focal = 4.3f;
-    int fret_start = 1;          // visible frets [fret_start .. fret_start + 11]
-    int num_frets = 12;
+    float fret_start = 1.0f;     // continuous floating-point left-most fret
+    float num_frets = 15.0f;     // default 15 frets visible [1..15] -> zero jumps for normal riffs
     int num_strings = 6;
     bool invert_strings = false;
 
@@ -579,14 +644,18 @@ struct HighwayProjector {
     // Fret boundary wire X (slot_edge in 0..num_frets)
     float fretWireX(float slot_edge, float z) const {
         float hw = halfW(z);
-        float u = std::clamp(slot_edge / static_cast<float>(num_frets), 0.0f, 1.0f);
+        float u = std::clamp(slot_edge / std::max(1.0f, num_frets), 0.0f, 1.0f);
         return (cx - hw) + u * (2.0f * hw);
     }
 
-    float fretCenterX(int fret, float z) const {
-        if (fret <= 0) return cx;
-        float rel = static_cast<float>(fret - fret_start) + 0.5f;
-        rel = std::clamp(rel, 0.25f, static_cast<float>(num_frets) - 0.25f);
+    float slotForFret(float fret) const {
+        return fret - fret_start;
+    }
+
+    float fretCenterX(float fret, float z) const {
+        if (fret <= 0.0f) return cx;
+        float rel = (fret - fret_start) + 0.5f;
+        rel = std::clamp(rel, 0.25f, num_frets - 0.25f);
         return fretWireX(rel, z);
     }
 
@@ -601,7 +670,7 @@ struct HighwayProjector {
     }
 
     float stringSpacingFront() const {
-        return (num_strings <= 4) ? 27.5f : 23.0f;
+        return (num_strings <= 4) ? 28.0f : 23.5f;
     }
 
     float stringY(int str_idx, float z) const {
@@ -626,6 +695,90 @@ std::string HighwayRenderer::midiToNoteName(int midi_note) {
     int pc = clamped % 12;
     int oct = (clamped / 12) - 1;
     return std::string(kSharpNames[pc]) + std::to_string(oct);
+}
+
+void HighwayRenderer::updateSmoothFretCamera(const RiffChart& chart,
+                                             HighwayHudState& state,
+                                             double dt_sec,
+                                             bool snap) {
+    // 6-bar (24-beat) phrase lookahead eliminates fret-to-fret camera jitter completely
+    HandBox cur_hb = chart.activeHandBoxAtBeat(state.current_beat);
+    int min_f = 99;
+    int max_f = 0;
+
+    for (const auto& ev : chart.events) {
+        double dz = ev.beat - state.current_beat;
+        if (dz >= -0.5 && dz <= 24.0) {
+            for (int f : ev.frets) {
+                if (f > 0) {
+                    min_f = std::min(min_f, f);
+                    max_f = std::max(max_f, f);
+                }
+            }
+            if (ev.slide_to_fret > 0) {
+                min_f = std::min(min_f, ev.slide_to_fret);
+                max_f = std::max(max_f, ev.slide_to_fret);
+            }
+        }
+    }
+    if (cur_hb.fret > 0 && state.current_beat >= cur_hb.start_beat - 0.5 &&
+        state.current_beat <= cur_hb.end_beat + 0.5) {
+        min_f = std::min(min_f, cur_hb.fret);
+        max_f = std::max(max_f, cur_hb.fret + std::max(1, cur_hb.span) - 1);
+    }
+    if (min_f > max_f) {
+        min_f = 1;
+        max_f = 12;
+    }
+
+    double target_start = 1.0;
+    double target_span = 15.0;
+
+    if (max_f <= 15) {
+        // Default home lock: frets [1..15] stay 100% motionless for chords & riffs!
+        target_start = 1.0;
+        target_span = 15.0;
+    } else {
+        target_span = std::clamp(static_cast<double>(max_f - min_f + 4), 15.0, 17.0);
+        if (!snap && state.cam_initialized &&
+            static_cast<double>(min_f) >= state.cam_fret_start + 0.5 &&
+            static_cast<double>(max_f) <= state.cam_fret_start + state.cam_num_frets - 1.2) {
+            // Hysteresis deadzone: upcoming phrase already fits cleanly -> zero movement
+            target_start = state.cam_fret_start;
+            target_span = state.cam_num_frets;
+        } else {
+            double mid = 0.5 * static_cast<double>(min_f + max_f);
+            double centered = mid - 0.5 * target_span + 0.5;
+            double ensure_max = static_cast<double>(max_f) - target_span + 2.0;
+            double desired = std::max(centered, ensure_max);
+            target_start = std::clamp(desired, 1.0, std::max(1.0, 25.0 - target_span));
+        }
+    }
+
+    if (snap || !state.cam_initialized) {
+        state.cam_fret_start = target_start;
+        state.cam_num_frets = target_span;
+        state.cam_initialized = true;
+        return;
+    }
+
+    double dt = std::clamp(dt_sec, 0.0, 0.1);
+    double alpha = 1.0 - std::exp(-dt * 3.5);
+    double max_step = 6.0 * dt;
+
+    double d_start = (target_start - state.cam_fret_start) * alpha;
+    d_start = std::clamp(d_start, -max_step, max_step);
+    state.cam_fret_start += d_start;
+    if (std::fabs(target_start - state.cam_fret_start) < 0.005) {
+        state.cam_fret_start = target_start;
+    }
+
+    double d_span = (target_span - state.cam_num_frets) * alpha;
+    d_span = std::clamp(d_span, -max_step, max_step);
+    state.cam_num_frets += d_span;
+    if (std::fabs(target_span - state.cam_num_frets) < 0.005) {
+        state.cam_num_frets = target_span;
+    }
 }
 
 void HighwayRenderer::renderToRgbaBuffer(int width,
@@ -660,25 +813,21 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     cv.fillRadialGlow(720.0f, 225.0f, 440.0f, 165.0f, theme.accent, 0.22f);
     cv.fillRadialGlow(720.0f, 760.0f, 520.0f, 140.0f, theme.warm, 0.10f);
 
-    // Determine visible fret window [fret_start .. fret_start + 11]
+    // Use smooth continuous camera window (default locked [1..15] with hysteresis for high solos)
     HandBox cur_hb = chart.activeHandBoxAtBeat(state.current_beat);
-    int max_vis_fret = cur_hb.fret + cur_hb.span;
-    for (const auto& ev : chart.events) {
-        double dz = ev.beat - state.current_beat;
-        if (dz >= -0.5 && dz <= 8.0) {
-            for (int f : ev.frets) max_vis_fret = std::max(max_vis_fret, f);
-            if (ev.slide_to_fret > 0) max_vis_fret = std::max(max_vis_fret, ev.slide_to_fret);
-        }
-    }
-    int fret_start = 1;
-    if (max_vis_fret > 12) {
-        fret_start = std::max(1, max_vis_fret - 10);
+    double cam_start = state.cam_fret_start;
+    double cam_span = state.cam_num_frets;
+    if (!state.cam_initialized) {
+        HighwayHudState tmp_cam = state;
+        updateSmoothFretCamera(chart, tmp_cam, 0.0, true);
+        cam_start = tmp_cam.cam_fret_start;
+        cam_span = tmp_cam.cam_num_frets;
     }
 
     HighwayProjector proj;
     proj.num_strings = n_strings;
-    proj.fret_start = fret_start;
-    proj.num_frets = 12;
+    proj.fret_start = static_cast<float>(std::clamp(cam_start, 1.0, 20.0));
+    proj.num_frets = static_cast<float>(std::clamp(cam_span, 12.0, 18.0));
     proj.invert_strings = state.invert_strings;
 
     // ========================================================================
@@ -948,7 +1097,7 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     cv.drawTextCentered(1296, 205, 200, grip_title, theme.fg_primary, 1, true);
 
     char hb_lbl[64];
-    std::snprintf(hb_lbl, sizeof(hb_lbl), "HAND POSITION: FRETS %d-%d",
+    std::snprintf(hb_lbl, sizeof(hb_lbl), "HAND: FRETS %d-%d",
                   cur_hb.fret, cur_hb.fret + cur_hb.span - 1);
     cv.drawTextClipped(1188, 242, 216, hb_lbl, theme.cyan.brighten(1.2f), 1, false);
 
@@ -1019,65 +1168,107 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     cv.drawTextClipped(1188, 644, 216, "[T] Tune [I] Flip [Q]", theme.fg_muted, 1, false);
 
     // ========================================================================
-    // ZONE E: Center 3D Perspective Rocksmith Note Highway (x: 284..1156)
+    // ZONE E: Center 3D Perspective Rocksmith Note Highway (x: 274..1156)
     // ========================================================================
+    const ColorRGBA kRsTeal{22, 214, 228, 255};
+    const ColorRGBA kRsGold{252, 228, 108, 255};
+    const ColorRGBA kRsStrum{255, 78, 92, 255};
+
     // 1. Fretboard Highway Runway Trapezoid (z = 8.0 down to z = 0.0)
     Canvas::Vec2 far_l{proj.fretWireX(0.0f, proj.z_max), proj.floorY(proj.z_max)};
-    Canvas::Vec2 far_r{proj.fretWireX(12.0f, proj.z_max), proj.floorY(proj.z_max)};
-    Canvas::Vec2 near_r{proj.fretWireX(12.0f, 0.0f), proj.floorY(0.0f)};
+    Canvas::Vec2 far_r{proj.fretWireX(proj.num_frets, proj.z_max), proj.floorY(proj.z_max)};
+    Canvas::Vec2 near_r{proj.fretWireX(proj.num_frets, 0.0f), proj.floorY(0.0f)};
     Canvas::Vec2 near_l{proj.fretWireX(0.0f, 0.0f), proj.floorY(0.0f)};
 
-    // Side vertical walls (gives deep 3D stage trough look)
+    // Side vertical walls (deep 3D stage trough)
     Canvas::Vec2 far_top_l{far_l.x, proj.stringY(proj.invert_strings ? (n_strings - 1) : 0, proj.z_max) - 10.0f};
     Canvas::Vec2 far_top_r{far_r.x, far_top_l.y};
     Canvas::Vec2 near_top_l{near_l.x, proj.stringY(proj.invert_strings ? (n_strings - 1) : 0, 0.0f) - 18.0f};
     Canvas::Vec2 near_top_r{near_r.x, near_top_l.y};
 
-    cv.fillQuadAA(far_top_l, far_l, near_l, near_top_l, ColorRGBA{16, 23, 40, 175});
-    cv.fillQuadAA(far_r, far_top_r, near_top_r, near_r, ColorRGBA{16, 23, 40, 175});
+    cv.fillQuadAA(far_top_l, far_l, near_l, near_top_l, ColorRGBA{14, 21, 36, 175});
+    cv.fillQuadAA(far_r, far_top_r, near_top_r, near_r, ColorRGBA{14, 21, 36, 175});
 
     // Dark ebony fretboard runway floor
-    cv.fillQuadAA(far_l, far_r, near_r, near_l, ColorRGBA{14, 19, 32, 245});
+    cv.fillQuadAA(far_l, far_r, near_r, near_l, ColorRGBA{12, 17, 28, 246});
 
-    // Alternating subtle fret lane shading + pearl inlay fret columns (3, 5, 7, 9, 12)
-    for (int col = 0; col < proj.num_frets; ++col) {
-        int fret_num = proj.fret_start + col;
-        bool is_inlay = (fret_num == 3 || fret_num == 5 || fret_num == 7 ||
-                         fret_num == 9 || fret_num == 12 || fret_num == 15);
-        if (is_inlay || (col % 2 == 1)) {
-            ColorRGBA lane_tint = is_inlay ? ColorRGBA{36, 50, 78, 95} : ColorRGBA{22, 30, 48, 60};
+    const int f_vis_lo = std::max(1, static_cast<int>(std::floor(proj.fret_start)));
+    const int f_vis_hi = static_cast<int>(std::ceil(proj.fret_start + proj.num_frets));
+    auto isInlayFret = [](int f) -> bool {
+        return (f == 3 || f == 5 || f == 7 || f == 9 || f == 12 || f == 15 || f == 17 || f == 19 || f == 21);
+    };
+
+    // Alternating subtle fret lane shading + pearl inlay fret column highlights
+    for (int fret_num = f_vis_lo; fret_num <= f_vis_hi; ++fret_num) {
+        float sa = std::clamp(proj.slotForFret(static_cast<float>(fret_num)), 0.0f, proj.num_frets);
+        float sb = std::clamp(proj.slotForFret(static_cast<float>(fret_num + 1)), 0.0f, proj.num_frets);
+        if (sb - sa < 0.05f) continue;
+
+        bool is_inlay = isInlayFret(fret_num);
+        if (is_inlay || (fret_num % 2 == 0)) {
+            ColorRGBA lane_tint = is_inlay ? ColorRGBA{34, 52, 78, 86} : ColorRGBA{20, 28, 44, 54};
             cv.fillQuadAA(
-                {proj.fretWireX(static_cast<float>(col), proj.z_max), proj.floorY(proj.z_max)},
-                {proj.fretWireX(static_cast<float>(col + 1), proj.z_max), proj.floorY(proj.z_max)},
-                {proj.fretWireX(static_cast<float>(col + 1), 0.0f), proj.floorY(0.0f)},
-                {proj.fretWireX(static_cast<float>(col), 0.0f), proj.floorY(0.0f)},
+                {proj.fretWireX(sa, proj.z_max), proj.floorY(proj.z_max)},
+                {proj.fretWireX(sb, proj.z_max), proj.floorY(proj.z_max)},
+                {proj.fretWireX(sb, 0.0f), proj.floorY(0.0f)},
+                {proj.fretWireX(sa, 0.0f), proj.floorY(0.0f)},
                 lane_tint);
         }
     }
 
-    // Active & Upcoming Dynamic Hand-Position Fret Box Glow on the Highway Floor
+    // Rocksmith Luminous Cyan/Teal 4-Fret Hand-Position Runway on Highway Floor
     for (const auto& hb : chart.hand_boxes) {
         float z0 = static_cast<float>(std::max(0.0, hb.start_beat - state.current_beat));
         float z1 = static_cast<float>(std::min(static_cast<double>(proj.z_max), hb.end_beat - state.current_beat));
         if (z1 <= 0.0f || z0 >= proj.z_max || z1 <= z0) continue;
 
-        float slot_a = static_cast<float>(std::clamp(hb.fret - proj.fret_start, 0, proj.num_frets - 1));
-        float slot_b = static_cast<float>(std::clamp(hb.fret + hb.span - proj.fret_start, 1, proj.num_frets));
+        float slot_a = std::clamp(proj.slotForFret(static_cast<float>(hb.fret)), 0.0f, proj.num_frets);
+        float slot_b = std::clamp(proj.slotForFret(static_cast<float>(hb.fret + hb.span)), 0.0f, proj.num_frets);
+        if (slot_b - slot_a < 0.1f) continue;
+
         cv.fillQuadAA(
             {proj.fretWireX(slot_a, z1), proj.floorY(z1)},
             {proj.fretWireX(slot_b, z1), proj.floorY(z1)},
             {proj.fretWireX(slot_b, z0), proj.floorY(z0)},
             {proj.fretWireX(slot_a, z0), proj.floorY(z0)},
-            theme.accent.withAlpha(46));
+            kRsTeal.withAlpha(54));
+
+        // Glowing cyan runway side rails
+        cv.drawLineAA(proj.fretWireX(slot_a, z1), proj.floorY(z1),
+                      proj.fretWireX(slot_a, z0), proj.floorY(z0), 2.4f, kRsTeal.withAlpha(195));
+        cv.drawLineAA(proj.fretWireX(slot_b, z1), proj.floorY(z1),
+                      proj.fretWireX(slot_b, z0), proj.floorY(z0), 2.4f, kRsTeal.withAlpha(195));
     }
 
     // Perspective Nickel Fret Wires running from horizon to strike line
-    for (int col = 0; col <= proj.num_frets; ++col) {
-        bool outer = (col == 0 || col == proj.num_frets);
-        ColorRGBA wcol = outer ? theme.accent.withAlpha(190) : ColorRGBA{95, 112, 145, 130};
-        cv.drawLineAA(proj.fretWireX(static_cast<float>(col), proj.z_max), proj.floorY(proj.z_max),
-                      proj.fretWireX(static_cast<float>(col), 0.0f), proj.floorY(0.0f),
-                      outer ? 2.4f : 1.2f, wcol);
+    for (int fret_edge = f_vis_lo; fret_edge <= f_vis_hi + 1; ++fret_edge) {
+        float sl = proj.slotForFret(static_cast<float>(fret_edge));
+        if (sl < -0.02f || sl > proj.num_frets + 0.02f) continue;
+        float sc_sl = std::clamp(sl, 0.0f, proj.num_frets);
+        bool in_hb_wire = (fret_edge >= cur_hb.fret && fret_edge <= cur_hb.fret + cur_hb.span);
+        ColorRGBA wcol = in_hb_wire ? kRsTeal.withAlpha(155) : ColorRGBA{95, 112, 145, 120};
+        cv.drawLineAA(proj.fretWireX(sc_sl, proj.z_max), proj.floorY(proj.z_max),
+                      proj.fretWireX(sc_sl, 0.0f), proj.floorY(0.0f),
+                      in_hb_wire ? 1.8f : 1.15f, wcol);
+    }
+    // Crisp outer highway borders
+    cv.drawLineAA(far_l.x, far_l.y, near_l.x, near_l.y, 2.4f, theme.accent.withAlpha(200));
+    cv.drawLineAA(far_r.x, far_r.y, near_r.x, near_r.y, 2.4f, theme.accent.withAlpha(200));
+
+    // Subtle On-Highway Pearloid Fret Anchor Numbers (3, 5, 7, 9, 12, 15, 17)
+    for (int fret_num = f_vis_lo; fret_num <= f_vis_hi; ++fret_num) {
+        if (!isInlayFret(fret_num)) continue;
+        float rel_c = proj.slotForFret(static_cast<float>(fret_num)) + 0.5f;
+        if (rel_c < 0.35f || rel_c > proj.num_frets - 0.35f) continue;
+        char f_anchor[8];
+        std::snprintf(f_anchor, sizeof(f_anchor), "%d", fret_num);
+        const float z_markers[2] = {1.8f, 4.8f};
+        for (float zm : z_markers) {
+            float mx = proj.fretWireX(rel_c, zm);
+            float my = proj.floorY(zm);
+            cv.drawTextCentered(static_cast<int>(mx), static_cast<int>(my - 6.0f), 28,
+                                f_anchor, ColorRGBA{172, 194, 224, 92}, 1, false);
+        }
     }
 
     // Perspective Beat & Barlines across the Highway Floor (with clean right-edge Bar labels)
@@ -1089,7 +1280,7 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
         bool is_barline = (beat_idx % bpb) == 0;
         float y_z = proj.floorY(z);
         float xl = proj.fretWireX(0.0f, z);
-        float xr = proj.fretWireX(12.0f, z);
+        float xr = proj.fretWireX(proj.num_frets, z);
 
         cv.drawLineAA(xl, y_z, xr, y_z,
                       is_barline ? 2.4f : 1.0f,
@@ -1101,6 +1292,32 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
             std::snprintf(blbl, sizeof(blbl), "B%d", bar_no);
             cv.drawTextClipped(static_cast<int>(xr + 8.0f), static_cast<int>(y_z - 6.0f),
                                42, blbl, theme.fg_muted, 1, true);
+        }
+    }
+
+    // ========================================================================
+    // Pre-Scan Upcoming Active Strings & Landing Targets (for Rocksmith Front Neck)
+    // ========================================================================
+    std::array<bool, 6> active_string = {{false, false, false, false, false, false}};
+    std::array<int, 6> next_string_fret = {{-1, -1, -1, -1, -1, -1}};
+    std::array<int, 6> next_string_finger = {{0, 0, 0, 0, 0, 0}};
+    std::array<float, 6> next_string_dz = {{99.0f, 99.0f, 99.0f, 99.0f, 99.0f, 99.0f}};
+
+    for (const auto& ev : chart.events) {
+        float dz = static_cast<float>(ev.beat - state.current_beat);
+        float dz_tail = static_cast<float>((ev.beat + ev.dur) - state.current_beat);
+        if (dz_tail < -0.10f || dz > 2.6f) continue;
+        for (int s = 0; s < n_strings; ++s) {
+            int fr = (s < static_cast<int>(ev.frets.size())) ? ev.frets[static_cast<size_t>(s)] : -1;
+            if (fr < 0) continue;
+            active_string[static_cast<size_t>(s)] = true;
+            float eff_dz = std::max(0.0f, dz);
+            if (eff_dz < next_string_dz[static_cast<size_t>(s)]) {
+                next_string_dz[static_cast<size_t>(s)] = eff_dz;
+                next_string_fret[static_cast<size_t>(s)] = fr;
+                next_string_finger[static_cast<size_t>(s)] =
+                    (s < static_cast<int>(ev.fingers.size())) ? ev.fingers[static_cast<size_t>(s)] : 0;
+            }
         }
     }
 
@@ -1121,6 +1338,20 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
         return a->beat > b->beat;
     });
 
+    // Helper: find immediately preceding note on the same string (for HO/PO curved legato arcs)
+    auto findPrevSameString = [&](const RiffEvent& cur, int str_idx) -> const RiffEvent* {
+        const RiffEvent* best = nullptr;
+        for (const auto& cand : chart.events) {
+            if (&cand == &cur) continue;
+            double gap = cur.beat - cand.beat;
+            if (gap <= 0.01 || gap > 2.5) continue;
+            int cfr = (str_idx < static_cast<int>(cand.frets.size())) ? cand.frets[static_cast<size_t>(str_idx)] : -1;
+            if (cfr < 0) continue;
+            if (!best || cand.beat > best->beat) best = &cand;
+        }
+        return best;
+    };
+
     // Pre-collect all visible note gem screen boxes so technique micro-badges NEVER collide
     // with any note gem (either background or foreground), chord tag, or earlier badge!
     struct RectI { int x0, y0, x1, y1; };
@@ -1139,9 +1370,9 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
         for (int s = 0; s < n_strings; ++s) {
             int fr = (s < static_cast<int>(ev.frets.size())) ? ev.frets[static_cast<size_t>(s)] : -1;
             if (fr <= 0) continue;
-            float nx = proj.fretCenterX(fr, zh);
+            float nx = proj.fretCenterX(static_cast<float>(fr), zh);
             float sy = proj.stringY(s, zh);
-            float gem_w = std::max(18.0f, 40.0f * sc);
+            float gem_w = std::max(18.0f, 38.0f * sc);
             float gem_h = std::max(12.0f, 20.0f * sc);
             all_gem_boxes.push_back(RectI{
                 static_cast<int>(std::floor(nx - 0.5f * gem_w)),
@@ -1176,25 +1407,24 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                     float zb = z_draw_head + (z_tail - z_draw_head) * u1;
 
                     if (fr == 0) {
-                        // Subtle translucent open-string sustain shimmer aligned to hand box
-                        float ox0_a = proj.fretWireX(static_cast<float>(std::clamp(cur_hb.fret - proj.fret_start, 0, 8)), za);
-                        float ox1_a = proj.fretWireX(static_cast<float>(std::clamp(cur_hb.fret + 4 - proj.fret_start, 4, 12)), za);
-                        float ox0_b = proj.fretWireX(static_cast<float>(std::clamp(cur_hb.fret - proj.fret_start, 0, 8)), zb);
-                        float ox1_b = proj.fretWireX(static_cast<float>(std::clamp(cur_hb.fret + 4 - proj.fret_start, 4, 12)), zb);
+                        float ox0_a = proj.fretWireX(std::clamp(proj.slotForFret(static_cast<float>(cur_hb.fret)), 0.0f, proj.num_frets - 4.0f), za);
+                        float ox1_a = proj.fretWireX(std::clamp(proj.slotForFret(static_cast<float>(cur_hb.fret + 4)), 4.0f, proj.num_frets), za);
+                        float ox0_b = proj.fretWireX(std::clamp(proj.slotForFret(static_cast<float>(cur_hb.fret)), 0.0f, proj.num_frets - 4.0f), zb);
+                        float ox1_b = proj.fretWireX(std::clamp(proj.slotForFret(static_cast<float>(cur_hb.fret + 4)), 4.0f, proj.num_frets), zb);
                         float ya = proj.stringY(s, za);
                         float yb = proj.stringY(s, zb);
-                        uint8_t oa = static_cast<uint8_t>(42.0f * (1.0f - 0.5f * u1));
+                        uint8_t oa = static_cast<uint8_t>(46.0f * (1.0f - 0.5f * u1));
                         cv.fillQuadAA({ox0_b, yb}, {ox1_b, yb}, {ox1_a, ya}, {ox0_a, ya}, scol.withAlpha(oa));
                         continue;
                     }
 
-                    float xa = proj.fretCenterX(fr, za);
-                    float xb = proj.fretCenterX(fr, zb);
+                    float xa = proj.fretCenterX(static_cast<float>(fr), za);
+                    float xb = proj.fretCenterX(static_cast<float>(fr), zb);
                     if (ev.tech == "slide" && ev.slide_to_fret > 0 && fr > 0) {
                         float f_a = fr + (ev.slide_to_fret - fr) * u0;
                         float f_b = fr + (ev.slide_to_fret - fr) * u1;
-                        xa = proj.fretWireX((f_a - proj.fret_start) + 0.5f, za);
-                        xb = proj.fretWireX((f_b - proj.fret_start) + 0.5f, zb);
+                        xa = proj.fretCenterX(f_a, za);
+                        xb = proj.fretCenterX(f_b, zb);
                     }
                     if (ev.tech == "vibrato") {
                         xa += std::sin(u0 * 18.0f) * 4.5f * proj.scaleAt(za);
@@ -1210,11 +1440,21 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                         yb -= lift_b;
                     }
 
-                    float wa = 12.0f * proj.scaleAt(za);
-                    float wb = 12.0f * proj.scaleAt(zb);
-                    uint8_t rib_alpha = static_cast<uint8_t>(165.0f * (1.0f - 0.35f * u1));
+                    float wa = 11.0f * proj.scaleAt(za);
+                    float wb = 11.0f * proj.scaleAt(zb);
+                    uint8_t rib_alpha = static_cast<uint8_t>(172.0f * (1.0f - 0.35f * u1));
                     cv.fillQuadAA({xb - wb, yb}, {xb + wb, yb}, {xa + wa, ya}, {xa - wa, ya},
                                   scol.withAlpha(rib_alpha));
+                }
+
+                // Crisp bright arrowhead at destination fret of a slide
+                if (ev.tech == "slide" && ev.slide_to_fret > 0 && fr > 0) {
+                    float end_x = proj.fretCenterX(static_cast<float>(ev.slide_to_fret), z_tail);
+                    float end_y = proj.stringY(s, z_tail);
+                    float dir = (ev.slide_to_fret >= fr) ? 1.0f : -1.0f;
+                    float asz = std::max(5.0f, 9.0f * proj.scaleAt(z_tail));
+                    cv.drawLineAA(end_x - dir * asz, end_y - asz * 0.65f, end_x, end_y, 2.2f, ColorRGBA{255, 255, 255, 235});
+                    cv.drawLineAA(end_x - dir * asz, end_y + asz * 0.65f, end_x, end_y, 2.2f, ColorRGBA{255, 255, 255, 235});
                 }
             }
         }
@@ -1224,15 +1464,30 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
         float zh = std::max(0.0f, z_head);
         float sc = proj.scaleAt(zh);
 
-        // 2. Translucent 3D Chord Pane + Floating Non-Overlapping Chord Name Tag
+        const bool is_fingerpick = (ev.tech == "arpeggio" || ev.tech == "fingerpick");
+        const bool is_pm_chord = (ev.is_chord && ev.tech == "palm_mute");
+
+        // 2. Rocksmith 3D Teal Chord Glass Pane + Strum Bar vs Hollow Fingerpick Frame
         if (ev.is_chord) {
             int min_f = 99;
             int max_f = 0;
             bool has_open = false;
+            int top_lane = n_strings - 1;
+            int bot_lane = 0;
+            int lowest_str_idx = 0;
+            bool found_str = false;
             for (int s = 0; s < n_strings; ++s) {
-                int fr = ev.frets[static_cast<size_t>(s)];
+                int fr = (s < static_cast<int>(ev.frets.size())) ? ev.frets[static_cast<size_t>(s)] : -1;
+                if (fr < 0) continue;
+                int ln = proj.stringToVisualLane(s);
+                top_lane = std::min(top_lane, ln);
+                bot_lane = std::max(bot_lane, ln);
+                if (!found_str) {
+                    lowest_str_idx = s;
+                    found_str = true;
+                }
                 if (fr == 0) has_open = true;
-                else if (fr > 0) {
+                else {
                     min_f = std::min(min_f, fr);
                     max_f = std::max(max_f, fr);
                 }
@@ -1241,26 +1496,82 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                 min_f = cur_hb.fret;
                 max_f = cur_hb.fret + 3;
             }
-            float pane_x0 = has_open ? proj.fretWireX(static_cast<float>(std::max(0, cur_hb.fret - proj.fret_start)), zh)
-                                     : proj.fretWireX(static_cast<float>(std::max(0, min_f - proj.fret_start)), zh) - 6.0f * sc;
-            float pane_x1 = proj.fretWireX(static_cast<float>(std::min(proj.num_frets, max_f - proj.fret_start + 1)), zh) + 6.0f * sc;
+            int pane_anchor_fret = has_open ? std::max(1, cur_hb.fret) : min_f;
+            int pane_end_fret = std::max(pane_anchor_fret + 2, max_f);
+
+            float sl0 = std::clamp(proj.slotForFret(static_cast<float>(pane_anchor_fret)), 0.0f, proj.num_frets - 1.0f);
+            float sl1 = std::clamp(proj.slotForFret(static_cast<float>(pane_end_fret + 1)), sl0 + 1.0f, proj.num_frets);
+            float pane_x0 = proj.fretWireX(sl0, zh) - 4.0f * sc;
+            float pane_x1 = proj.fretWireX(sl1, zh) + 4.0f * sc;
             float top_sy = proj.stringY(proj.invert_strings ? (n_strings - 1) : 0, zh) - 15.0f * sc;
             float bot_sy = proj.floorY(zh);
+            float pane_w = std::max(36.0f, pane_x1 - pane_x0);
+            float pane_h = std::max(26.0f, bot_sy - top_sy);
 
-            cv.fillRoundedRect(pane_x0, top_sy, std::max(28.0f, pane_x1 - pane_x0), std::max(24.0f, bot_sy - top_sy),
-                               8.0f * sc,
-                               theme.accent.withAlpha(44),
-                               theme.accent.brighten(1.25f).withAlpha(185),
-                               1.6f);
+            if (is_fingerpick) {
+                // Hollow dashed teal chord frame (NO solid strum bar -> fingerpick / arpeggio!)
+                cv.fillRoundedRect(pane_x0, top_sy, pane_w, pane_h, 6.0f * sc,
+                                   kRsTeal.withAlpha(18));
+                cv.drawDashedRectAA(pane_x0, top_sy, pane_w, pane_h, 1.8f,
+                                    kRsTeal.brighten(1.2f).withAlpha(205), 7.0f, 5.0f);
+            } else {
+                // Vivid Rocksmith translucent teal 3D chord glass pane + glowing base bar
+                cv.fillRoundedRect(pane_x0, top_sy, pane_w, pane_h, 7.0f * sc,
+                                   kRsTeal.withAlpha(56),
+                                   kRsTeal.brighten(1.25f).withAlpha(220),
+                                   2.0f);
+                cv.drawLineAA(pane_x0 + 4.0f, bot_sy - 2.0f, pane_x1 - 4.0f, bot_sy - 2.0f,
+                              3.2f * sc, kRsTeal.brighten(1.3f).withAlpha(225));
 
-            if (!ev.chord_name.empty() && sc >= 0.42f) {
-                int pill_w = std::max(44, Canvas::measureText(ev.chord_name, 1) + 18);
+                // Prominent Rocksmith Horizontal STRUM BAR across the chord pane!
+                float strum_y = top_sy + pane_h * 0.52f;
+                ColorRGBA strum_col = found_str
+                                          ? theme.string_colors[static_cast<size_t>(lowest_str_idx)]
+                                          : kRsStrum;
+                if (is_pm_chord) {
+                    cv.drawDashedLineAA(pane_x0 + 6.0f, strum_y, pane_x1 - 6.0f, strum_y,
+                                        std::max(2.5f, 4.5f * sc), strum_col.withAlpha(225), 8.0f, 5.0f);
+                } else {
+                    cv.drawLineAA(pane_x0 + 4.0f, strum_y, pane_x1 - 4.0f, strum_y,
+                                  std::max(4.5f, 8.0f * sc), strum_col.withAlpha(80));
+                    cv.drawLineAA(pane_x0 + 6.0f, strum_y, pane_x1 - 6.0f, strum_y,
+                                  std::max(2.5f, 4.2f * sc), strum_col.brighten(1.25f).withAlpha(245));
+                    // Down-strum chevron 'v' centered on the strum bar
+                    float smx = 0.5f * (pane_x0 + pane_x1);
+                    float ch_sz = std::max(4.0f, 7.0f * sc);
+                    cv.drawLineAA(smx - ch_sz, strum_y - ch_sz * 0.4f, smx, strum_y + ch_sz * 0.65f,
+                                  2.0f, ColorRGBA{255, 255, 255, 235});
+                    cv.drawLineAA(smx + ch_sz, strum_y - ch_sz * 0.4f, smx, strum_y + ch_sz * 0.65f,
+                                  2.0f, ColorRGBA{255, 255, 255, 235});
+                }
+            }
+
+            // Bold Rocksmith left-edge Fret Anchor Number beside the chord pane (e.g. "1", "3", "5")
+            if (sc >= 0.48f) {
+                char anchor_buf[16];
+                std::snprintf(anchor_buf, sizeof(anchor_buf), "%d", pane_anchor_fret);
+                int anchor_x = static_cast<int>(pane_x0 - 14.0f * sc);
+                int anchor_y = static_cast<int>(top_sy + 0.5f * pane_h - 6.0f);
+                if (anchor_x >= 286) {
+                    cv.drawTextCentered(anchor_x, anchor_y, 26, anchor_buf,
+                                        ColorRGBA{240, 250, 255, 240}, 1, true);
+                }
+            }
+
+            // Floating Non-Overlapping Chord Name Tag (+ PICK / PM indicator)
+            std::string chord_tag = ev.chord_name;
+            if (is_fingerpick) {
+                chord_tag = chord_tag.empty() ? "PICK" : (chord_tag + " PICK");
+            } else if (is_pm_chord) {
+                chord_tag = chord_tag.empty() ? "PM" : (chord_tag + " PM");
+            }
+            if (!chord_tag.empty() && sc >= 0.42f) {
+                int pill_w = std::max(48, Canvas::measureText(chord_tag, 1) + 18);
                 int pill_h = 20;
                 int pill_x = static_cast<int>(0.5f * (pane_x0 + pane_x1)) - pill_w / 2;
                 int pill_y = static_cast<int>(top_sy) - pill_h - 4;
-                pill_x = std::clamp(pill_x, 296, 1144 - pill_w);
+                pill_x = std::clamp(pill_x, 286, 1146 - pill_w);
 
-                // Shift slightly if colliding with an already placed chord tag
                 RectI cand{pill_x - 3, pill_y - 2, pill_x + pill_w + 3, pill_y + pill_h + 2};
                 bool collides = false;
                 for (const auto& r : placed_chord_tags) {
@@ -1271,16 +1582,17 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                 }
                 if (!collides && pill_y >= 152) {
                     placed_chord_tags.push_back(cand);
+                    ColorRGBA tag_border = is_fingerpick ? kRsGold : kRsTeal;
                     cv.fillRoundedRect(static_cast<float>(pill_x), static_cast<float>(pill_y),
                                        static_cast<float>(pill_w), static_cast<float>(pill_h),
-                                       6.0f, theme.bg_panel_elev.withAlpha(242), theme.accent, 1.2f);
+                                       6.0f, theme.bg_panel_elev.withAlpha(244), tag_border, 1.3f);
                     cv.drawTextCentered(pill_x + pill_w / 2, pill_y + 4, pill_w - 6,
-                                        ev.chord_name, theme.fg_primary, 1, true);
+                                        chord_tag, theme.fg_primary, 1, true);
                 }
             }
         }
 
-        // 3. Individual 3D Note Gems + Fret-Drop Guides + Fret Numbers + Technique Badges
+        // 3. Individual 3D Note Gems + Legato HO/PO Arcs + Technique Cues + String Clarity Guides
         for (int s = 0; s < n_strings; ++s) {
             int fr = (s < static_cast<int>(ev.frets.size())) ? ev.frets[static_cast<size_t>(s)] : -1;
             if (fr < 0) continue;
@@ -1291,11 +1603,11 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
 
             if (fr == 0) {
                 // Open-string wide glowing bar spanning active hand box
-                float ox0 = proj.fretWireX(static_cast<float>(std::clamp(cur_hb.fret - proj.fret_start, 0, 8)), zh);
-                float ox1 = proj.fretWireX(static_cast<float>(std::clamp(cur_hb.fret + 4 - proj.fret_start, 4, 12)), zh);
+                float ox0 = proj.fretWireX(std::clamp(proj.slotForFret(static_cast<float>(cur_hb.fret)), 0.0f, proj.num_frets - 4.0f), zh);
+                float ox1 = proj.fretWireX(std::clamp(proj.slotForFret(static_cast<float>(cur_hb.fret + 4)), 4.0f, proj.num_frets), zh);
                 float bh = std::max(7.0f, 12.0f * sc);
-                cv.fillRoundedRect(ox0, sy - 0.5f * bh, std::max(40.0f, ox1 - ox0), bh, 4.0f,
-                                   scol.withAlpha(235), ColorRGBA{255, 255, 255, 230}, 1.3f);
+                cv.fillRoundedRect(ox0, sy - 0.5f * bh, std::max(44.0f, ox1 - ox0), bh, 4.0f,
+                                   scol.withAlpha(235), ColorRGBA{255, 255, 255, 235}, 1.4f);
                 if (sc >= 0.55f) {
                     cv.drawTextCentered(static_cast<int>(0.5f * (ox0 + ox1)), static_cast<int>(sy - 6.0f),
                                         64, "OPEN", ColorRGBA{10, 14, 24, 255}, 1, false);
@@ -1303,14 +1615,52 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                 continue;
             }
 
-            float nx = proj.fretCenterX(fr, zh);
+            float nx = proj.fretCenterX(static_cast<float>(fr), zh);
 
-            // Vertical laser drop-stem anchoring floating string gem to its exact fret lane on floor
-            cv.drawLineAA(nx, sy + 6.0f * sc, nx, fy, std::max(1.0f, 1.8f * sc), scol.withAlpha(125));
-            cv.fillRadialGlow(nx, fy, 16.0f * sc, 5.0f * sc, scol, 0.30f);
+            // Curved Legato Arc for Hammer-On / Pull-Off connecting from previous note on same string
+            const bool is_hopo = (ev.tech == "hammer_on" || ev.tech == "pull_off");
+            if (is_hopo && !ev.is_chord) {
+                if (const RiffEvent* prev_ev = findPrevSameString(ev, s)) {
+                    float pz = static_cast<float>(prev_ev->beat - state.current_beat);
+                    if (pz >= -0.05f && pz <= proj.z_max) {
+                        float pzh = std::max(0.0f, pz);
+                        int pfr = prev_ev->frets[static_cast<size_t>(s)];
+                        float px0 = (pfr > 0) ? proj.fretCenterX(static_cast<float>(pfr), pzh) : nx;
+                        float py0 = proj.stringY(s, pzh);
+                        float mid_x = 0.5f * (px0 + nx);
+                        float mid_y = std::min(py0, sy) - 18.0f * sc;
+                        // 6-segment quadratic Bezier legato arc
+                        constexpr int kArcSegs = 6;
+                        for (int k = 0; k < kArcSegs; ++k) {
+                            float t0 = static_cast<float>(k) / static_cast<float>(kArcSegs);
+                            float t1 = static_cast<float>(k + 1) / static_cast<float>(kArcSegs);
+                            auto qpt = [&](float t) -> Canvas::Vec2 {
+                                float u = 1.0f - t;
+                                return {u * u * px0 + 2.0f * u * t * mid_x + t * t * nx,
+                                        u * u * py0 + 2.0f * u * t * mid_y + t * t * sy};
+                            };
+                            auto a = qpt(t0);
+                            auto b = qpt(t1);
+                            cv.drawLineAA(a.x, a.y, b.x, b.y, 2.2f * sc + 0.8f, ColorRGBA{255, 255, 255, 210});
+                            cv.drawLineAA(a.x, a.y, b.x, b.y, 4.0f * sc, scol.withAlpha(110));
+                        }
+                    }
+                }
+            }
 
-            float gem_w = std::max(18.0f, 40.0f * sc);
-            float gem_h = std::max(12.0f, 20.0f * sc);
+            // Vertical laser drop-stem + glowing floor anchor ring
+            cv.drawLineAA(nx, sy + 6.0f * sc, nx, fy, std::max(1.2f, 2.2f * sc), scol.withAlpha(155));
+            cv.fillRadialGlow(nx, fy, 18.0f * sc, 6.0f * sc, scol, 0.38f);
+
+            // Subtle horizontal string-level guide wings across the fret slot for instant string read
+            if (!ev.is_chord) {
+                float fl = proj.fretWireX(std::clamp(proj.slotForFret(static_cast<float>(fr)), 0.0f, proj.num_frets), zh);
+                float fr_x = proj.fretWireX(std::clamp(proj.slotForFret(static_cast<float>(fr + 1)), 0.0f, proj.num_frets), zh);
+                cv.drawLineAA(fl + 2.0f, sy, fr_x - 2.0f, sy, std::max(1.2f, 2.0f * sc), scol.withAlpha(95));
+            }
+
+            float gem_w = std::max(18.0f, (ev.is_chord ? 34.0f : 38.0f) * sc);
+            float gem_h = std::max(12.0f, (ev.is_chord ? 17.0f : 21.0f) * sc);
             float gx = nx - 0.5f * gem_w;
             float gy = sy - 0.5f * gem_h;
 
@@ -1320,40 +1670,63 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                 Canvas::Vec2 d1{nx + 0.55f * gem_w, sy};
                 Canvas::Vec2 d2{nx, gy + gem_h + 2.0f};
                 Canvas::Vec2 d3{nx - 0.55f * gem_w, sy};
-                cv.fillQuadAA(d0, d1, d2, d3, scol.withAlpha(220));
-                cv.drawLineAA(d0.x, d0.y, d1.x, d1.y, 1.8f, ColorRGBA{255, 255, 255, 240});
-                cv.drawLineAA(d1.x, d1.y, d2.x, d2.y, 1.8f, ColorRGBA{255, 255, 255, 240});
-                cv.drawLineAA(d2.x, d2.y, d3.x, d3.y, 1.8f, ColorRGBA{255, 255, 255, 240});
-                cv.drawLineAA(d3.x, d3.y, d0.x, d0.y, 1.8f, ColorRGBA{255, 255, 255, 240});
+                cv.fillQuadAA(d0, d1, d2, d3, scol.withAlpha(225));
+                cv.drawLineAA(d0.x, d0.y, d1.x, d1.y, 1.8f, ColorRGBA{255, 255, 255, 245});
+                cv.drawLineAA(d1.x, d1.y, d2.x, d2.y, 1.8f, ColorRGBA{255, 255, 255, 245});
+                cv.drawLineAA(d2.x, d2.y, d3.x, d3.y, 1.8f, ColorRGBA{255, 255, 255, 245});
+                cv.drawLineAA(d3.x, d3.y, d0.x, d0.y, 1.8f, ColorRGBA{255, 255, 255, 245});
+            } else if (is_hopo && !ev.is_chord) {
+                // Rocksmith Hammer-On / Pull-Off: distinct bright white-rimmed hollow/ringed gem!
+                cv.fillRoundedRect(gx - 1.5f, gy - 1.5f, gem_w + 3.0f, gem_h + 3.0f, 7.0f * sc,
+                                   ColorRGBA{255, 255, 255, 240}, scol.brighten(1.25f), 2.0f);
+                cv.fillRoundedRect(gx + 2.5f, gy + 2.5f, std::max(6.0f, gem_w - 5.0f), std::max(6.0f, gem_h - 5.0f),
+                                   4.0f * sc, scol.withAlpha(185), ColorRGBA{255, 255, 255, 220}, 1.1f);
             } else {
                 // Bevelled 3D Rocksmith Note Gem
                 cv.fillRoundedRect(gx, gy, gem_w, gem_h, 6.0f * sc,
-                                   scol.withAlpha(242), ColorRGBA{255, 255, 255, 235}, 1.4f);
+                                   scol.withAlpha(245), ColorRGBA{255, 255, 255, 240}, 1.5f);
                 // Specular top highlight bar
                 cv.fillRoundedRect(gx + 3.0f * sc, gy + 2.0f * sc,
                                    std::max(4.0f, gem_w - 6.0f * sc), std::max(2.0f, 4.5f * sc),
-                                   2.0f, ColorRGBA{255, 255, 255, 95});
+                                   2.0f, ColorRGBA{255, 255, 255, 105});
             }
 
-            // Palm-Mute 'X' corner marks
+            // Full-face Palm-Mute 'X' cross (unmistakable at 120 fps!)
             if (ev.tech == "palm_mute") {
-                cv.drawLineAA(gx + 3.0f, gy + 3.0f, gx + 9.0f * sc, gy + gem_h - 3.0f, 1.6f, ColorRGBA{15, 20, 32, 230});
-                cv.drawLineAA(gx + 9.0f * sc, gy + 3.0f, gx + 3.0f, gy + gem_h - 3.0f, 1.6f, ColorRGBA{15, 20, 32, 230});
+                cv.drawLineAA(gx + 3.0f, gy + 2.5f, gx + gem_w - 3.0f, gy + gem_h - 2.5f, 2.2f, ColorRGBA{12, 16, 26, 235});
+                cv.drawLineAA(gx + gem_w - 3.0f, gy + 2.5f, gx + 3.0f, gy + gem_h - 2.5f, 2.2f, ColorRGBA{12, 16, 26, 235});
             }
 
-            // Crisp Fret Number centered inside dark inner badge on the gem
+            // Stacked glowing upward Bend Chevrons '^' directly above the gem
+            if (ev.tech == "bend" && ev.bend_cents > 0 && sc >= 0.45f) {
+                int chevrons = std::clamp(static_cast<int>(std::llround(ev.bend_cents / 100.0)), 1, 3);
+                for (int c = 0; c < chevrons; ++c) {
+                    float cy_b = gy - (5.0f + c * 6.5f) * sc;
+                    float cw = 8.5f * sc;
+                    float ch = 4.5f * sc;
+                    cv.drawLineAA(nx - cw, cy_b + ch, nx, cy_b, 2.2f, kRsGold);
+                    cv.drawLineAA(nx + cw, cy_b + ch, nx, cy_b, 2.2f, kRsGold);
+                }
+            }
+
+            // Crisp Fret Number (or Finger Number on chords) centered inside dark inner badge
             if (sc >= 0.44f) {
                 char fbuf[16];
-                std::snprintf(fbuf, sizeof(fbuf), "%d", fr);
+                int fg = (s < static_cast<int>(ev.fingers.size())) ? ev.fingers[static_cast<size_t>(s)] : 0;
+                if (ev.is_chord && fg > 0) {
+                    std::snprintf(fbuf, sizeof(fbuf), "%d", fg);
+                } else {
+                    std::snprintf(fbuf, sizeof(fbuf), "%d", fr);
+                }
                 int fw = Canvas::measureText(fbuf, 1);
                 cv.fillRoundedRect(nx - 0.5f * (fw + 6.0f), sy - 7.0f,
                                    static_cast<float>(fw + 6), 14.0f, 4.0f,
-                                   ColorRGBA{10, 14, 24, 195});
+                                   ColorRGBA{10, 14, 24, 200});
                 cv.drawTextCentered(static_cast<int>(nx), static_cast<int>(sy - 6.0f),
                                     static_cast<int>(gem_w), fbuf, ColorRGBA{255, 255, 255, 255}, 1, false);
             }
 
-            // Technique Micro-Badge (H / P / Bend Arrow / Slide) with strict screen-space collision avoidance
+            // Technique Micro-Badge (H / P / PM / Bend / Slide) with strict screen-space collision avoidance
             if (sc >= 0.50f && !ev.is_chord) {
                 std::string tbadge;
                 if (ev.tech == "hammer_on") tbadge = "H";
@@ -1376,7 +1749,7 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                     }};
 
                     for (const auto& [bx, by] : candidates) {
-                        if (bx < 296 || bx + bw > 1148 || by < 154) continue;
+                        if (bx < 284 || bx + bw > 1152 || by < 154) continue;
                         RectI b_rect{bx, by, bx + bw, by + bh};
                         bool hit = false;
                         for (const auto& gb : all_gem_boxes) {
@@ -1394,10 +1767,12 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                         }
                         if (!hit) {
                             placed_tech_badges.push_back(b_rect);
+                            ColorRGBA badge_rim = is_hopo ? ColorRGBA{255, 255, 255, 245} : scol.brighten(1.2f);
                             cv.fillRoundedRect(static_cast<float>(bx), static_cast<float>(by),
                                                static_cast<float>(bw), static_cast<float>(bh), 4.0f,
-                                               ColorRGBA{12, 18, 32, 236}, scol.brighten(1.2f), 1.0f);
-                            cv.drawTextCentered(bx + bw / 2, by + 1, bw, tbadge, scol.brighten(1.3f), 1, false);
+                                               ColorRGBA{12, 18, 32, 240}, badge_rim, 1.2f);
+                            cv.drawTextCentered(bx + bw / 2, by + 1, bw, tbadge,
+                                                is_hopo ? ColorRGBA{255, 255, 255, 255} : scol.brighten(1.3f), 1, false);
                             break;
                         }
                     }
@@ -1407,17 +1782,65 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     }
 
     // ========================================================================
-    // Front Fretboard Strike Gate (z = 0): Glowing Colored Strings, Pegs & Fret Apron
+    // Front Fretboard Strike Gate (z = 0): Pearloid Inlays, Gold Hand-Box Posts,
+    // Glowing Active Strings, Finger Landing Targets & Smooth Fret Apron
     // ========================================================================
     float gate_x0 = proj.fretWireX(0.0f, 0.0f);
-    float gate_x1 = proj.fretWireX(12.0f, 0.0f);
+    float gate_x1 = proj.fretWireX(proj.num_frets, 0.0f);
     float gate_top_y = proj.stringY(proj.invert_strings ? (n_strings - 1) : 0, 0.0f) - 18.0f;
     float gate_bot_y = proj.floorY(0.0f);
 
-    // Metallic Strike Gate Frame
+    // Rich dark rosewood/ebony front fretboard backing behind strings
+    cv.fillVerticalGradient(static_cast<int>(gate_x0), static_cast<int>(gate_top_y),
+                            static_cast<int>(gate_x1 - gate_x0), static_cast<int>(gate_bot_y - gate_top_y),
+                            ColorRGBA{14, 19, 32, 200}, ColorRGBA{10, 14, 24, 228});
+
+    // Translucent cyan wash on the front fretboard inside the active 4-fret HandBox
+    {
+        float hb_x0 = proj.fretWireX(std::clamp(proj.slotForFret(static_cast<float>(cur_hb.fret)), 0.0f, proj.num_frets), 0.0f);
+        float hb_x1 = proj.fretWireX(std::clamp(proj.slotForFret(static_cast<float>(cur_hb.fret + cur_hb.span)), 0.0f, proj.num_frets), 0.0f);
+        if (hb_x1 - hb_x0 > 4.0f) {
+            cv.fillRoundedRect(hb_x0, gate_top_y + 2.0f, hb_x1 - hb_x0, (gate_bot_y - gate_top_y) - 4.0f,
+                               2.0f, kRsTeal.withAlpha(32));
+        }
+    }
+
+    // Pearloid Fretboard Inlay Dots (3, 5, 7, 9 single; 12 double; 15, 17, 19 single)
+    for (int fret_num = f_vis_lo; fret_num <= f_vis_hi; ++fret_num) {
+        if (!isInlayFret(fret_num)) continue;
+        float rel_c = proj.slotForFret(static_cast<float>(fret_num)) + 0.5f;
+        if (rel_c < 0.25f || rel_c > proj.num_frets - 0.25f) continue;
+        float ix = proj.fretWireX(rel_c, 0.0f);
+        float mid_y = 0.5f * (gate_top_y + gate_bot_y);
+        ColorRGBA pearl{182, 206, 228, 125};
+        ColorRGBA pearl_rim{230, 244, 255, 150};
+        if (fret_num == 12) {
+            cv.fillCircleAA(ix, gate_top_y + 0.30f * (gate_bot_y - gate_top_y), 7.5f, pearl, pearl_rim, 1.0f);
+            cv.fillCircleAA(ix, gate_top_y + 0.70f * (gate_bot_y - gate_top_y), 7.5f, pearl, pearl_rim, 1.0f);
+        } else {
+            cv.fillCircleAA(ix, mid_y, 8.0f, pearl, pearl_rim, 1.0f);
+        }
+    }
+
+    // Vertical Front Fret Posts: Lit Rocksmith GOLD framing active 4-fret HandBox, metallic steel elsewhere
+    for (int fret_edge = f_vis_lo; fret_edge <= f_vis_hi + 1; ++fret_edge) {
+        float sl = proj.slotForFret(static_cast<float>(fret_edge));
+        if (sl < -0.02f || sl > proj.num_frets + 0.02f) continue;
+        float px_wire = proj.fretWireX(std::clamp(sl, 0.0f, proj.num_frets), 0.0f);
+        bool is_hb_post = (fret_edge >= cur_hb.fret && fret_edge <= cur_hb.fret + cur_hb.span);
+        if (is_hb_post) {
+            // Soft golden halo + crisp bright yellow/gold fret post (Rocksmith signature!)
+            cv.drawLineAA(px_wire, gate_top_y - 2.0f, px_wire, gate_bot_y + 4.0f, 8.5f, kRsGold.withAlpha(46));
+            cv.drawLineAA(px_wire, gate_top_y - 2.0f, px_wire, gate_bot_y + 4.0f, 4.0f, kRsGold.withAlpha(246));
+        } else {
+            cv.drawLineAA(px_wire, gate_top_y + 2.0f, px_wire, gate_bot_y + 2.0f, 2.2f, ColorRGBA{112, 126, 152, 160});
+        }
+    }
+
+    // Metallic Strike Gate Outer Rails & Nut/Bridge Floor Bar
     cv.drawLineAA(gate_x0, gate_top_y, gate_x0, gate_bot_y + 28.0f, 3.0f, theme.accent.withAlpha(220));
     cv.drawLineAA(gate_x1, gate_top_y, gate_x1, gate_bot_y + 28.0f, 3.0f, theme.accent.withAlpha(220));
-    cv.drawLineAA(gate_x0, gate_bot_y, gate_x1, gate_bot_y, 3.2f, theme.fg_primary.withAlpha(220));
+    cv.drawLineAA(gate_x0, gate_bot_y, gate_x1, gate_bot_y, 3.2f, theme.fg_primary.withAlpha(225));
 
     static const char* kGuitarPegs[6] = {"E", "A", "D", "G", "B", "e"};
     static const char* kGuitarDropDPegs[6] = {"D", "A", "D", "G", "B", "e"};
@@ -1425,44 +1848,113 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     static const char* kBassDropDPegs[4] = {"D", "A", "D", "G"};
     bool is_drop_d = (!chart.tuning.empty() && chart.tuning[0] == 38);
 
+    // Check if ANY string is upcoming (fallback: keep all strings moderately visible if resting)
+    bool any_active_str = false;
+    for (int s = 0; s < n_strings; ++s) {
+        if (active_string[static_cast<size_t>(s)]) any_active_str = true;
+    }
+
+    // Glowing Active Strings vs Subtle Inactive Strings + Left Pegs + Front-Neck Landing Cues
+    const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(state.wall_time_sec) * 8.0f);
     for (int s = 0; s < n_strings; ++s) {
         float sy = proj.stringY(s, 0.0f);
         ColorRGBA scol = theme.string_colors[static_cast<size_t>(s)];
-        float gauge = (n_strings == 4) ? (3.2f - 0.35f * s) : (2.7f - 0.25f * s);
-        cv.drawLineAA(gate_x0, sy, gate_x1, sy, gauge, scol.withAlpha(235));
+        bool is_act = active_string[static_cast<size_t>(s)];
+        float base_gauge = (n_strings == 4) ? (3.4f - 0.35f * s) : (2.9f - 0.24f * s);
 
-        // Left Nut String Peg Pill (x: 292..324)
+        if (is_act) {
+            // 3-layer Rocksmith neon active string beam!
+            cv.drawLineAA(gate_x0, sy, gate_x1, sy, base_gauge + 8.5f, scol.withAlpha(44));
+            cv.drawLineAA(gate_x0, sy, gate_x1, sy, base_gauge + 3.4f, scol.withAlpha(128));
+            cv.drawLineAA(gate_x0, sy, gate_x1, sy, base_gauge + 0.6f, scol.brighten(1.32f).withAlpha(255));
+        } else {
+            uint8_t dim_a = any_active_str ? 96 : 180;
+            cv.drawLineAA(gate_x0, sy, gate_x1, sy, std::max(1.3f, base_gauge * 0.72f), scol.withAlpha(dim_a));
+        }
+
+        // Left Nut String Peg Pill (clear of left telemetry card at x=268)
         const char* peg = (n_strings == 4)
                               ? (is_drop_d ? kBassDropDPegs[s] : kBassPegs[s])
                               : (is_drop_d ? kGuitarDropDPegs[s] : kGuitarPegs[s]);
-        cv.fillRoundedRect(gate_x0 - 36.0f, sy - 9.0f, 28.0f, 18.0f, 5.0f,
-                           scol.withAlpha(220), ColorRGBA{255, 255, 255, 210}, 1.0f);
-        cv.drawTextCentered(static_cast<int>(gate_x0 - 22.0f), static_cast<int>(sy - 6.0f),
-                            24, peg, ColorRGBA{10, 14, 24, 255}, 1, false);
+        if (is_act) {
+            cv.fillRadialGlow(gate_x0 - 20.0f, sy, 22.0f, 14.0f, scol, 0.45f);
+            cv.fillRoundedRect(gate_x0 - 34.0f, sy - 9.5f, 28.0f, 19.0f, 5.0f,
+                               scol.brighten(1.15f).withAlpha(250), ColorRGBA{255, 255, 255, 245}, 1.5f);
+            cv.drawTextCentered(static_cast<int>(gate_x0 - 20.0f), static_cast<int>(sy - 6.0f),
+                                24, peg, ColorRGBA{8, 12, 20, 255}, 1, false);
+        } else {
+            cv.fillRoundedRect(gate_x0 - 34.0f, sy - 8.5f, 28.0f, 17.0f, 5.0f,
+                               scol.withAlpha(any_active_str ? 82 : 175),
+                               scol.withAlpha(any_active_str ? 130 : 210), 1.0f);
+            cv.drawTextCentered(static_cast<int>(gate_x0 - 20.0f), static_cast<int>(sy - 6.0f),
+                                24, peg, ColorRGBA{225, 234, 246, static_cast<uint8_t>(any_active_str ? 170 : 245)}, 1, false);
+        }
+
+        // Front-Neck Target Landing Box & Finger Dot right on (next_fret, string_y) at z = 0!
+        int nf = next_string_fret[static_cast<size_t>(s)];
+        if (is_act && nf >= 0 && next_string_dz[static_cast<size_t>(s)] <= 1.85f) {
+            float urgency = std::clamp(1.0f - next_string_dz[static_cast<size_t>(s)] / 1.85f, 0.30f, 1.0f);
+            if (nf == 0) {
+                // Glowing open-string landing ring at the nut
+                cv.fillRadialGlow(gate_x0 + 10.0f, sy, 22.0f, 14.0f, scol.brighten(1.25f), 0.55f * urgency);
+                cv.fillCircleAA(gate_x0 + 4.0f, sy, 8.5f, ColorRGBA{255, 255, 255, 235}, scol, 2.2f);
+            } else {
+                float tx = proj.fretCenterX(static_cast<float>(nf), 0.0f);
+                float slot_w = (gate_x1 - gate_x0) / std::max(1.0f, proj.num_frets);
+                float box_w = std::clamp(slot_w * 0.78f, 26.0f, 44.0f);
+                float box_h = 16.0f + 2.0f * pulse * urgency;
+
+                // Pulsing Rocksmith colored landing frame on the front string
+                cv.fillRadialGlow(tx, sy, box_w * 0.85f, 18.0f, scol.brighten(1.2f), 0.45f * urgency);
+                cv.fillRoundedRect(tx - 0.5f * box_w, sy - 0.5f * box_h, box_w, box_h, 4.5f,
+                                   scol.withAlpha(static_cast<uint8_t>(55.0f * urgency)),
+                                   scol.brighten(1.3f).withAlpha(245), 2.2f);
+
+                // Crisp circular white finger badge ('1'..'4' or fret numeral if finger==0)
+                int fg = next_string_finger[static_cast<size_t>(s)];
+                char fdot[16];
+                if (fg > 0) {
+                    std::snprintf(fdot, sizeof(fdot), "%d", fg);
+                } else {
+                    std::snprintf(fdot, sizeof(fdot), "%d", nf);
+                }
+                cv.fillCircleAA(tx, sy, 9.5f, ColorRGBA{248, 252, 255, 245}, scol, 2.0f);
+                cv.drawTextCentered(static_cast<int>(tx), static_cast<int>(sy - 6.0f), 18,
+                                    fdot, ColorRGBA{12, 16, 26, 255}, 1, false);
+            }
+        }
     }
 
-    // Bottom Fret Number Apron (y: 800..842) with Glowing Active Hand-Position Highlight
+    // Bottom Fret Number Apron (y: 800..842) with Continuous Smooth Float Clipping & Gold/Cyan HandBox
     cv.fillRoundedRect(gate_x0, gate_bot_y + 2.0f, gate_x1 - gate_x0, 38.0f, 6.0f,
                        ColorRGBA{12, 18, 32, 245}, theme.border_subtle, 1.0f);
 
-    for (int col = 0; col < proj.num_frets; ++col) {
-        int fret_no = proj.fret_start + col;
-        float fx0 = proj.fretWireX(static_cast<float>(col), 0.0f);
-        float fx1 = proj.fretWireX(static_cast<float>(col + 1), 0.0f);
+    for (int fret_no = f_vis_lo; fret_no <= f_vis_hi; ++fret_no) {
+        float sa = std::clamp(proj.slotForFret(static_cast<float>(fret_no)), 0.0f, proj.num_frets);
+        float sb = std::clamp(proj.slotForFret(static_cast<float>(fret_no + 1)), 0.0f, proj.num_frets);
+        if (sb - sa < 0.15f) continue;
+
+        float fx0 = proj.fretWireX(sa, 0.0f);
+        float fx1 = proj.fretWireX(sb, 0.0f);
+        float fw_px = fx1 - fx0;
         bool in_hand_box = (fret_no >= cur_hb.fret && fret_no < cur_hb.fret + cur_hb.span);
 
         if (in_hand_box) {
-            cv.fillRoundedRect(fx0 + 2.0f, gate_bot_y + 5.0f, (fx1 - fx0) - 4.0f, 32.0f, 5.0f,
-                               theme.accent.withAlpha(85), theme.accent.brighten(1.25f), 1.4f);
-        } else if (col > 0) {
+            cv.fillRoundedRect(fx0 + 2.0f, gate_bot_y + 5.0f, std::max(4.0f, fw_px - 4.0f), 32.0f, 5.0f,
+                               kRsTeal.withAlpha(78), kRsGold.withAlpha(230), 1.6f);
+        } else if (sa > 0.05f) {
             cv.drawLineAA(fx0, gate_bot_y + 4.0f, fx0, gate_bot_y + 38.0f, 1.0f, theme.border_subtle);
         }
 
-        char fn_buf[16];
-        std::snprintf(fn_buf, sizeof(fn_buf), "%d", fret_no);
-        cv.drawTextCentered(static_cast<int>(0.5f * (fx0 + fx1)), static_cast<int>(gate_bot_y + 15.0f),
-                            static_cast<int>(fx1 - fx0 - 4.0f), fn_buf,
-                            in_hand_box ? ColorRGBA{255, 255, 255, 255} : theme.fg_muted, 1, true);
+        if (fw_px >= 18.0f) {
+            char fn_buf[16];
+            std::snprintf(fn_buf, sizeof(fn_buf), "%d", fret_no);
+            cv.drawTextCentered(static_cast<int>(0.5f * (fx0 + fx1)), static_cast<int>(gate_bot_y + 15.0f),
+                                static_cast<int>(fw_px - 4.0f), fn_buf,
+                                in_hand_box ? ColorRGBA{255, 255, 255, 255}
+                                            : (isInlayFret(fret_no) ? theme.fg_primary.withAlpha(200) : theme.fg_muted),
+                                1, true);
+        }
     }
 
     // ========================================================================

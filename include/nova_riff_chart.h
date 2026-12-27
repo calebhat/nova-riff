@@ -1277,11 +1277,11 @@ inline RiffChart makeShowcaseGuitarChart() {
         c.events.push_back(std::move(e));
     };
 
-    // Bar 9 (beats 32..36): F5 power chord punch + palm-muted chugs + octave dyad
+    // Bar 9 (beats 32..36): F5 power chord punch + palm-muted chugs + fingerpicked Am/E arpeggio
     add(32.0, 1.0, true, "F5", {1, 3, 3, -1, -1, -1}, {1, 3, 4, 0, 0, 0}, "normal");
     add(33.0, 0.5, false, "", {1, -1, -1, -1, -1, -1}, {1, 0, 0, 0, 0, 0}, "palm_mute");
     add(33.5, 0.5, false, "", {1, -1, -1, -1, -1, -1}, {1, 0, 0, 0, 0, 0}, "palm_mute");
-    add(34.0, 0.75, true, "Am/E", {0, 0, 2, 2, 1, -1}, {0, 0, 2, 3, 1, 0}, "normal");
+    add(34.0, 0.75, true, "Am/E", {0, 0, 2, 2, 1, -1}, {0, 0, 2, 3, 1, 0}, "arpeggio");
     add(35.0, 0.5, false, "", {-1, 3, -1, -1, -1, -1}, {0, 2, 0, 0, 0, 0}, "hammer_on");
     add(35.5, 0.5, false, "", {-1, -1, 3, -1, -1, -1}, {0, 0, 1, 0, 0, 0}, "slide", 0, 5);
 

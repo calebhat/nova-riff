@@ -406,6 +406,7 @@ HighwayHudState makeShowcasePreviewState(const RiffChart& chart) {
         -3,
         1.82
     });
+    HighwayRenderer::updateSmoothFretCamera(chart, st, 0.0, true);
     return st;
 }
 
@@ -605,6 +606,7 @@ int main(int argc, char** argv) {
     hud.is_looping = true;
     hud.shm_tap_active = false;
     hud.current_pass = 1;
+    HighwayRenderer::updateSmoothFretCamera(chart, hud, 0.0, true);
     reconfigureComper(hud.loop_start_beat, hud.loop_end_beat, chart.bpm);
 
     auto showToast = [&](std::string msg) {
@@ -677,6 +679,7 @@ int main(int argc, char** argv) {
                             dsp.setInstrumentMode(chart.instrument == "bass" ? InstrumentMode::Bass
                                                                              : InstrumentMode::Guitar);
                             stretcher.setSpeed(static_cast<float>(chart.speed_pct) / 100.0f);
+                            HighwayRenderer::updateSmoothFretCamera(chart, hud, 0.0, true);
                             showToast("Hydrated chart from Bitwig: " + chart.title);
                         }
                     }
@@ -979,6 +982,8 @@ int main(int argc, char** argv) {
                 }
             }
         }
+
+        HighwayRenderer::updateSmoothFretCamera(chart, hud, dt, false);
 
         int vw = 1440, vh = 900;
         SDL_GetWindowSizeInPixels(win, &vw, &vh);

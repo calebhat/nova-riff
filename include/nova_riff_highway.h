@@ -117,6 +117,11 @@ struct HighwayHudState {
 
     double wall_time_sec = 1.0;
     std::vector<HitSpark> hit_sparks;
+
+    // Smooth zero-jump fretboard camera (continuous floating-point fret window)
+    double cam_fret_start = 1.0;
+    double cam_num_frets = 15.0;
+    bool cam_initialized = false;
 };
 
 // Offscreen RGB/RGBA Software Framebuffer + OpenGL 3.3 Core Hardware Presenter
@@ -153,6 +158,13 @@ public:
                            const OmarchyTheme& theme);
 
     static std::string midiToNoteName(int midi_note);
+
+    // Rock-solid hysteresis fretboard camera: stays locked at [1..15] for normal riffs
+    // and glides smoothly only when high-fret solos exceed the visible window.
+    static void updateSmoothFretCamera(const RiffChart& chart,
+                                       HighwayHudState& state,
+                                       double dt_sec,
+                                       bool snap = false);
 
 private:
     bool gl_initialized_ = false;

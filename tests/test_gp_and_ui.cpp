@@ -407,7 +407,47 @@ color6 = "#06b6d4"
     pf.close();
     unlink(png_path.c_str());
 
-    std::printf("[PASS] 3. Omarchy theme parser + 1440x900 offscreen RGBA PNG renderer\n");
+    // Zero-jump fretboard camera guarantee: frets 1..15 stay 100% locked with 0.000 drift
+    RiffChart jump_chart = makeShowcaseGuitarChart();
+    jump_chart.events.clear();
+    jump_chart.hand_boxes = {{0.0, 8.0, 1, 4}, {8.0, 16.0, 10, 4}, {16.0, 24.0, 1, 4}};
+    const int test_frets[] = {1, 4, 8, 12, 13, 15, 8, 3, 1};
+    for (int i = 0; i < 9; ++i) {
+        RiffEvent ev;
+        ev.id = i;
+        ev.beat = static_cast<double>(i * 2);
+        ev.dur = 1.0;
+        ev.frets = {test_frets[i], -1, -1, -1, -1, -1};
+        ev.fingers = {1, 0, 0, 0, 0, 0};
+        jump_chart.events.push_back(ev);
+    }
+    HighwayHudState cam_st;
+    cam_st.current_beat = 0.0;
+    HighwayRenderer::updateSmoothFretCamera(jump_chart, cam_st, 0.0, true);
+    check(std::fabs(cam_st.cam_fret_start - 1.0) < 1e-6 && std::fabs(cam_st.cam_num_frets - 15.0) < 1e-6,
+          "Camera initializes locked to [1..15]");
+    for (double b = 0.0; b <= 18.0; b += 0.25) {
+        cam_st.current_beat = b;
+        HighwayRenderer::updateSmoothFretCamera(jump_chart, cam_st, 1.0 / 60.0, false);
+        check(std::fabs(cam_st.cam_fret_start - 1.0) < 1e-6, "Zero camera jump across frets 1..15");
+    }
+
+    // High-fret solo (fret 19) smoothly glides without instant snapping
+    RiffEvent solo_ev;
+    solo_ev.id = 99;
+    solo_ev.beat = 40.0;
+    solo_ev.dur = 2.0;
+    solo_ev.frets = {-1, -1, -1, -1, -1, 19};
+    solo_ev.fingers = {0, 0, 0, 0, 0, 4};
+    jump_chart.events.push_back(solo_ev);
+    cam_st.current_beat = 36.0;
+    double before_start = cam_st.cam_fret_start;
+    HighwayRenderer::updateSmoothFretCamera(jump_chart, cam_st, 1.0 / 60.0, false);
+    double step_delta = cam_st.cam_fret_start - before_start;
+    check(step_delta > 0.001 && step_delta <= (6.0 / 60.0) + 1e-5,
+          "High-fret solo pans smoothly (clamped <= 6 frets/sec, no snap)");
+
+    std::printf("[PASS] 3. Omarchy theme parser + 1440x900 Rocksmith highway + zero-jump camera\n");
 }
 
 // ============================================================================
