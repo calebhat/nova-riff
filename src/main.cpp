@@ -86,10 +86,15 @@ SDL_HitTestResult SDLCALL novaRiffHitTest(SDL_Window* win, const SDL_Point* pt, 
     if (top) return SDL_HITTEST_RESIZE_TOP;
     if (bottom) return SDL_HITTEST_RESIZE_BOTTOM;
 
-    // Canonical 1440x900 mapping for draggable top header bar (excluding [X] close button)
+    // Canonical 1440x900 mapping for draggable top header bar (excluding interactive controls & [X])
     const float cx = (static_cast<float>(pt->x) / static_cast<float>(ww)) * 1440.0f;
     const float cy = (static_cast<float>(pt->y) / static_cast<float>(wh)) * 900.0f;
-    if (cy <= 66.0f && !isCloseButtonCanonical(cx, cy)) {
+    if (cy <= 66.0f &&
+        !isCloseButtonCanonical(cx, cy) &&
+        !HighwayRenderer::HeaderHitboxes::kInstrumentSelect.contains(cx, cy) &&
+        !HighwayRenderer::HeaderHitboxes::kModeTrack.contains(cx, cy) &&
+        !HighwayRenderer::HeaderHitboxes::kPlayPauseBtn.contains(cx, cy) &&
+        !HighwayRenderer::HeaderHitboxes::kLoopBtn.contains(cx, cy)) {
         return SDL_HITTEST_DRAGGABLE;
     }
     return SDL_HITTEST_NORMAL;
@@ -811,6 +816,117 @@ int main(int argc, char** argv) {
     int in_pocket_hits = 0;
     double pocket_offset_sum_ms = 0.0;
 
+    double last_render_wall_sec = -10.0;
+    bool ui_dirty = true;
+    HighwayRenderer::updateUiAnimations(chart, hud, 0.0, true);
+
+    auto setActiveViewMode = [&](int mode) {
+        hud.open_select = HighwayHudState::SelectId::None;
+        hud.hovered_select_option = -1;
+        hud.show_comper_overlay = (mode == 1);
+        hud.tuner_focus = (mode == 2);
+        hud.show_help_overlay = (mode == 3);
+        if (hud.show_comper_overlay) refreshComperHudState();
+        ui_dirty = true;
+    };
+
+    auto triggerDropComp = [&]() {
+        CompStitchResult sres{};
+        std::string wav_out = "/tmp/nova-riff-comp.wav";
+        if (comper.stitchAndWriteWav24(wav_out, nullptr, sres) && sres.ok) {
+            std::string trk = active_track_name;
+            double ls = hud.loop_start_beat;
+            double le = hud.loop_end_beat;
+            bool repl = hud.recomp_replace_mode;
+            showToast("DROPPING STITCHED COMP TO BITWIG...");
+            std::thread([wav_out, trk, ls, le, repl]() {
+                BitwigRpcClient::triggerCliDropComp(wav_out, trk, ls, le, repl, nullptr, nullptr);
+            }).detach();
+        } else {
+            showToast("NO RECORDED LOOP PASSES YET TO COMP");
+        }
+        ui_dirty = true;
+    };
+
+    auto applySelectOption = [&](HighwayHudState::SelectId sel_id, const HighwayRenderer::SelectOption& opt) {
+        switch (sel_id) {
+            case HighwayHudState::SelectId::Instrument: {
+                const bool want_bass = (opt.value == "bass");
+                const bool is_bass_now = (chart.instrument == "bass" || chart.strings == 4);
+                if (want_bass != is_bass_now) {
+                    if (!explicit_chart_loaded) {
+                        chart = want_bass ? makeShowcaseBassChart() : makeShowcaseGuitarChart();
+                    } else {
+                        chart.instrument = want_bass ? "bass" : "guitar";
+                        chart.strings = want_bass ? 4 : 6;
+                        chart.tuning.clear();
+                        chart.normalizeInstrumentDefaults();
+                    }
+                    dsp.setInstrumentMode(want_bass ? InstrumentMode::Bass : InstrumentMode::Guitar);
+                    hud.selected_amp_rig_override.clear();
+                    reconfigureComper(hud.loop_start_beat, hud.loop_end_beat, hud.live_bpm);
+                    HighwayRenderer::updateSmoothFretCamera(chart, hud, 0.0, true);
+                    scheduleChartSaveBack();
+                    showToast(want_bass ? "INSTRUMENT: 4-STRING BASS" : "INSTRUMENT: 6-STRING GUITAR");
+                }
+                break;
+            }
+            case HighwayHudState::SelectId::Tuning:
+            case HighwayHudState::SelectId::TunerTuning: {
+                if (HighwayRenderer::applyTuningPreset(chart, opt.value)) {
+                    scheduleChartSaveBack();
+                    showToast("TUNING: " + opt.label);
+                }
+                break;
+            }
+            case HighwayHudState::SelectId::StringView: {
+                hud.invert_strings = (opt.int_val != 0);
+                showToast(hud.invert_strings ? "STRING ORDER: TABLATURE (LOW-E BOTTOM)"
+                                             : "STRING ORDER: ROCKSMITH (LOW-E TOP)");
+                break;
+            }
+            case HighwayHudState::SelectId::DropMode: {
+                hud.recomp_replace_mode = (opt.int_val != 0);
+                showToast(hud.recomp_replace_mode ? "COMP DROP MODE: REPLACE LOOP CLIP"
+                                                  : "COMP DROP MODE: LAYER NEW CLIP");
+                break;
+            }
+            case HighwayHudState::SelectId::AmpRig: {
+                hud.selected_amp_rig_override = opt.value;
+                showToast(opt.value.empty() ? "AMP RIG FIT: AUTO (AUDITOR)"
+                                            : ("AMP RIG TARGET: " + opt.label));
+                break;
+            }
+            case HighwayHudState::SelectId::PracticeSpeed: {
+                applySpeedPercent(opt.int_val, true);
+                break;
+            }
+            case HighwayHudState::SelectId::Difficulty: {
+                int lvl = std::clamp(opt.int_val, 1, 5);
+                BrainBridge::applyDynamicDifficulty(chart, lvl);
+                scheduleChartSaveBack();
+                showToast("DYNAMIC DIFFICULTY: " + std::to_string(lvl) + "/5");
+                break;
+            }
+            case HighwayHudState::SelectId::ComperFilter: {
+                hud.comper_filter_mode = std::clamp(opt.int_val, 0, 3);
+                showToast("COMPER VIEW: " + opt.label);
+                break;
+            }
+            case HighwayHudState::SelectId::ComperSort: {
+                hud.comper_sort_mode = std::clamp(opt.int_val, 0, 2);
+                showToast("COMPER SORT: " + opt.label);
+                break;
+            }
+            case HighwayHudState::SelectId::None:
+            default:
+                break;
+        }
+        hud.open_select = HighwayHudState::SelectId::None;
+        hud.hovered_select_option = -1;
+        ui_dirty = true;
+    };
+
     bool running = true;
     while (running && !g_sig_stop.load(std::memory_order_relaxed)) {
         auto t_now = std::chrono::steady_clock::now();
@@ -826,6 +942,7 @@ int main(int argc, char** argv) {
             OmarchyTheme probed = OmarchyTheme::loadDefaultOrUser();
             if (probed.loaded_mtime != theme.loaded_mtime) {
                 theme = probed;
+                ui_dirty = true;
             }
         }
 
@@ -862,6 +979,7 @@ int main(int argc, char** argv) {
                             reconfigureComper(hud.loop_start_beat, hud.loop_end_beat, hud.live_bpm);
                             HighwayRenderer::updateSmoothFretCamera(chart, hud, 0.0, true);
                             showToast("Hydrated chart from Bitwig: " + chart.title);
+                            ui_dirty = true;
                         }
                     }
                 }
@@ -881,11 +999,13 @@ int main(int argc, char** argv) {
                         refreshComperHudState();
                         showToast("NOVA AUDIT: Loaded " + std::to_string(parsed_audits.size()) +
                                   " bar technique cues", 3.5);
+                        ui_dirty = true;
                     }
                 } else if ((shm->flags.load(std::memory_order_acquire) & kFlagHasAudits) == 0u) {
                     last_seen_audit_gen = cur_agen;
                     comper.clear_external_audits();
                     refreshComperHudState();
+                    ui_dirty = true;
                 }
             }
         }
@@ -895,73 +1015,99 @@ int main(int argc, char** argv) {
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
                 running = false;
+            } else if (ev.type == SDL_EVENT_WINDOW_RESIZED || ev.type == SDL_EVENT_WINDOW_EXPOSED) {
+                ui_dirty = true;
+            } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+                int ww = 1280, wh = 760;
+                SDL_GetWindowSize(win, &ww, &wh);
+                if (ww > 0 && wh > 0) {
+                    hud.mouse_x = (ev.motion.x / static_cast<float>(ww)) * 1440.0f;
+                    hud.mouse_y = (ev.motion.y / static_cast<float>(wh)) * 900.0f;
+                    if (hud.open_select != HighwayHudState::SelectId::None) {
+                        const auto opts = HighwayRenderer::selectOptions(hud.open_select, chart, hud);
+                        int hov_idx = -1;
+                        for (size_t i = 0; i < opts.size(); ++i) {
+                            if (HighwayRenderer::selectOptionRect(hud.open_select, opts.size(), i)
+                                    .contains(hud.mouse_x, hud.mouse_y)) {
+                                hov_idx = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                        hud.hovered_select_option = hov_idx;
+                    }
+                    ui_dirty = true;
+                }
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT) {
+                hud.mouse_down = false;
+                ui_dirty = true;
             } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                hud.mouse_down = true;
+                ui_dirty = true;
                 int ww = 1280, wh = 760;
                 SDL_GetWindowSize(win, &ww, &wh);
                 if (ww > 0 && wh > 0) {
                     const float cx = (ev.button.x / static_cast<float>(ww)) * 1440.0f;
                     const float cy = (ev.button.y / static_cast<float>(wh)) * 900.0f;
-                    if (isCloseButtonCanonical(cx, cy)) {
-                        running = false;
-                    } else if (HighwayRenderer::PracticeHitboxes::kToggleBtn.contains(cx, cy)) {
-                        if (hud.practice_mode) {
-                            applySpeedPercent(100, true);
-                        } else {
-                            applySpeedPercent(std::clamp(hud.practice_speed_pct, 25, 95), true);
-                        }
-                    } else if (HighwayRenderer::PracticeHitboxes::kSpd50.contains(cx, cy)) {
-                        applySpeedPercent(50, true);
-                    } else if (HighwayRenderer::PracticeHitboxes::kSpd75.contains(cx, cy)) {
-                        applySpeedPercent(75, true);
-                    } else if (HighwayRenderer::PracticeHitboxes::kSpd85.contains(cx, cy)) {
-                        applySpeedPercent(85, true);
-                    } else if (HighwayRenderer::PracticeHitboxes::kSpd100.contains(cx, cy)) {
-                        applySpeedPercent(100, true);
-                    } else if (HighwayRenderer::PracticeHitboxes::kStepDown.contains(cx, cy)) {
-                        applySpeedPercent(hud.active_speed_pct - 5, true);
-                    } else if (HighwayRenderer::PracticeHitboxes::kStepUp.contains(cx, cy)) {
-                        applySpeedPercent(hud.active_speed_pct + 5, true);
-                    } else if (HighwayRenderer::PracticeHitboxes::kWaitBtn.contains(cx, cy)) {
-                        hud.wait_for_note = !hud.wait_for_note;
-                        if (!hud.wait_for_note) {
-                            stretcher.setWaitForNoteFreeze(false);
-                            if (wait_paused_bitwig) {
-                                wait_paused_bitwig = false;
-                                std::thread([&bitwig_rpc]() { bitwig_rpc.setPlaying(true, nullptr); }).detach();
-                            }
-                        }
-                        showToast(hud.wait_for_note ? "WAIT-FOR-NOTE: ON" : "WAIT-FOR-NOTE: OFF");
-                    } else if (HighwayRenderer::PracticeHitboxes::kHelpPill.contains(cx, cy)) {
-                        hud.show_help_overlay = !hud.show_help_overlay;
-                    } else if (HighwayRenderer::CoachHitboxes::kDiResetBtn.contains(cx, cy) ||
-                               HighwayRenderer::CoachHitboxes::kDiMeterBar.contains(cx, cy)) {
-                        reset_live_di_peak(local_di_state);
-                        hud.di_peak_hold_dbfs = -120.0;
-                        hud.di_clipped_count = 0;
-                        if (!active_ipc_sock.empty()) {
-                            std::string sock_copy = active_ipc_sock;
-                            std::thread([sock_copy]() { sendResetDiPeakToClapSocket(sock_copy); }).detach();
-                        }
-                        showToast("DI PEAK HOLD & CLIP COUNTER RESET");
-                    } else if (HighwayRenderer::CoachHitboxes::kComperToggleBtn.contains(cx, cy)) {
-                        hud.show_comper_overlay = !hud.show_comper_overlay;
-                        if (hud.show_comper_overlay) refreshComperHudState();
-                    } else if (HighwayRenderer::CoachHitboxes::kQuickPunchInBtn.contains(cx, cy)) {
-                        const RiffBarAudit* worst = nullptr;
-                        for (const auto& ba : hud.bar_audits) {
-                            if (ba.verdict == "REDO_PUNCH_IN" || ba.verdict == "TIGHTEN") {
-                                if (!worst ||
-                                    (ba.verdict == "REDO_PUNCH_IN" && worst->verdict != "REDO_PUNCH_IN") ||
-                                    (ba.verdict == worst->verdict && ba.technique_score < worst->technique_score)) {
-                                    worst = &ba;
+                    hud.mouse_x = cx;
+                    hud.mouse_y = cy;
+
+                    // 1. If a Select dropdown popover is open, intercept option click or outside dismiss FIRST!
+                    if (hud.open_select != HighwayHudState::SelectId::None) {
+                        const auto cur_sel = hud.open_select;
+                        const auto opts = HighwayRenderer::selectOptions(cur_sel, chart, hud);
+                        const auto menu_r = HighwayRenderer::selectMenuRect(cur_sel, opts.size(), nullptr);
+                        if (menu_r.contains(cx, cy)) {
+                            for (size_t i = 0; i < opts.size(); ++i) {
+                                if (HighwayRenderer::selectOptionRect(cur_sel, opts.size(), i).contains(cx, cy)) {
+                                    applySelectOption(cur_sel, opts[i]);
+                                    break;
                                 }
                             }
-                        }
-                        if (worst) {
-                            triggerPunchInRedo(*worst);
                         } else {
-                            hud.show_comper_overlay = !hud.show_comper_overlay;
-                            refreshComperHudState();
+                            hud.open_select = HighwayHudState::SelectId::None;
+                            hud.hovered_select_option = -1;
+                        }
+                        continue;
+                    }
+
+                    // 2. Top Header Controls (always accessible)
+                    if (isCloseButtonCanonical(cx, cy)) {
+                        running = false;
+                    } else if (HighwayRenderer::SelectHitboxes::kInstrument.contains(cx, cy)) {
+                        hud.open_select = HighwayHudState::SelectId::Instrument;
+                        hud.hovered_select_option = -1;
+                    } else if (HighwayRenderer::HeaderHitboxes::kModeHighway.contains(cx, cy)) {
+                        setActiveViewMode(0);
+                    } else if (HighwayRenderer::HeaderHitboxes::kModeComper.contains(cx, cy)) {
+                        setActiveViewMode(1);
+                    } else if (HighwayRenderer::HeaderHitboxes::kModeTuner.contains(cx, cy)) {
+                        setActiveViewMode(2);
+                    } else if (HighwayRenderer::HeaderHitboxes::kModeKeys.contains(cx, cy)) {
+                        setActiveViewMode(3);
+                    } else if (HighwayRenderer::HeaderHitboxes::kPlayPauseBtn.contains(cx, cy)) {
+                        bool target_play = !hud.is_playing;
+                        hud.is_playing = target_play;
+                        std::thread([&bitwig_rpc, target_play]() {
+                            bitwig_rpc.setPlaying(target_play, nullptr);
+                        }).detach();
+                        showToast(target_play ? "PLAYBACK: PLAYING" : "PLAYBACK: PAUSED");
+                    } else if (HighwayRenderer::HeaderHitboxes::kLoopBtn.contains(cx, cy)) {
+                        hud.is_looping = !hud.is_looping;
+                        showToast(hud.is_looping ? "LOOP REPEAT: ON" : "LOOP REPEAT: OFF");
+                    } else if (HighwayRenderer::HeaderHitboxes::kDropCompBtn.contains(cx, cy)) {
+                        triggerDropComp();
+                    }
+                    // 3. Active Modal Overlays (Shortcuts / Precision Tuner / Loop Comper)
+                    else if (hud.show_help_overlay) {
+                        if (HighwayRenderer::CoachHitboxes::kModalCloseBtn.contains(cx, cy)) {
+                            hud.show_help_overlay = false;
+                        }
+                    } else if (hud.tuner_focus && !hud.show_comper_overlay) {
+                        if (HighwayRenderer::CoachHitboxes::kModalCloseBtn.contains(cx, cy)) {
+                            hud.tuner_focus = false;
+                        } else if (HighwayRenderer::SelectHitboxes::kTunerTuning.contains(cx, cy)) {
+                            hud.open_select = HighwayHudState::SelectId::TunerTuning;
+                            hud.hovered_select_option = -1;
                         }
                     } else if (hud.show_comper_overlay) {
                         const int l_start = chart.beatToBarNumber(hud.loop_start_beat);
@@ -969,6 +1115,12 @@ int main(int argc, char** argv) {
                         const int grid_bars = std::clamp(l_end - l_start + 1, 1, 8);
                         if (HighwayRenderer::CoachHitboxes::kComperCloseBtn.contains(cx, cy)) {
                             hud.show_comper_overlay = false;
+                        } else if (HighwayRenderer::SelectHitboxes::kComperFilter.contains(cx, cy)) {
+                            hud.open_select = HighwayHudState::SelectId::ComperFilter;
+                            hud.hovered_select_option = -1;
+                        } else if (HighwayRenderer::SelectHitboxes::kComperSort.contains(cx, cy)) {
+                            hud.open_select = HighwayHudState::SelectId::ComperSort;
+                            hud.hovered_select_option = -1;
                         } else if (HighwayRenderer::CoachHitboxes::kComperPunchInBtn.contains(cx, cy)) {
                             const RiffBarAudit* sel = nullptr;
                             for (const auto& ps : hud.comp_passes) {
@@ -993,10 +1145,35 @@ int main(int argc, char** argv) {
                             if (!sel && !hud.bar_audits.empty()) sel = &hud.bar_audits.front();
                             if (sel) triggerPunchInRedo(*sel);
                         } else {
-                            const int n_rows = std::min<int>(6, static_cast<int>(hud.comp_passes.size()));
+                            // Match the same filtered/sorted row order as the renderer
+                            std::vector<const CompPassSummary*> vis_passes;
+                            for (const auto& ps : hud.comp_passes) {
+                                bool keep = true;
+                                if (hud.comper_filter_mode == 1) keep = ps.starred;
+                                else if (hud.comper_filter_mode == 2) keep = !ps.trashed && ps.technique_score >= 82.0f;
+                                else if (hud.comper_filter_mode == 3) {
+                                    keep = false;
+                                    for (const auto& ba : ps.bar_audits) {
+                                        if (ba.verdict == "REDO_PUNCH_IN" || ba.verdict == "TIGHTEN") { keep = true; break; }
+                                    }
+                                }
+                                if (keep) vis_passes.push_back(&ps);
+                            }
+                            if (hud.comper_sort_mode == 1) {
+                                std::stable_sort(vis_passes.begin(), vis_passes.end(),
+                                                 [](const CompPassSummary* a, const CompPassSummary* b) {
+                                                     return a->technique_score > b->technique_score;
+                                                 });
+                            } else if (hud.comper_sort_mode == 2) {
+                                std::stable_sort(vis_passes.begin(), vis_passes.end(),
+                                                 [](const CompPassSummary* a, const CompPassSummary* b) {
+                                                     return a->di_score > b->di_score;
+                                                 });
+                            }
+                            const int n_rows = std::min<int>(6, static_cast<int>(vis_passes.size()));
                             bool handled_row = false;
                             for (int r = 0; r < n_rows && !handled_row; ++r) {
-                                const int pass_idx = hud.comp_passes[static_cast<size_t>(r)].pass_index;
+                                const int pass_idx = vis_passes[static_cast<size_t>(r)]->pass_index;
                                 if (HighwayRenderer::comperStarBtnRect(r).contains(cx, cy)) {
                                     bool next_v = !comper.is_take_starred(pass_idx);
                                     comper.set_take_starred(pass_idx, next_v);
@@ -1023,6 +1200,72 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
+                    }
+                    // 4. Left & Right Studio Panel Controls & Styled Select Dropdowns
+                    else if (HighwayRenderer::PracticeHitboxes::kTunerExpandBtn.contains(cx, cy)) {
+                        setActiveViewMode(2);
+                    } else if (HighwayRenderer::SelectHitboxes::kTuning.contains(cx, cy)) {
+                        hud.open_select = HighwayHudState::SelectId::Tuning;
+                        hud.hovered_select_option = -1;
+                    } else if (HighwayRenderer::SelectHitboxes::kStringView.contains(cx, cy)) {
+                        hud.open_select = HighwayHudState::SelectId::StringView;
+                        hud.hovered_select_option = -1;
+                    } else if (HighwayRenderer::SelectHitboxes::kDropMode.contains(cx, cy)) {
+                        hud.open_select = HighwayHudState::SelectId::DropMode;
+                        hud.hovered_select_option = -1;
+                    } else if (HighwayRenderer::SelectHitboxes::kAmpRig.contains(cx, cy)) {
+                        hud.open_select = HighwayHudState::SelectId::AmpRig;
+                        hud.hovered_select_option = -1;
+                    } else if (HighwayRenderer::SelectHitboxes::kPracticeSpeed.contains(cx, cy)) {
+                        hud.open_select = HighwayHudState::SelectId::PracticeSpeed;
+                        hud.hovered_select_option = -1;
+                    } else if (HighwayRenderer::SelectHitboxes::kDifficulty.contains(cx, cy)) {
+                        hud.open_select = HighwayHudState::SelectId::Difficulty;
+                        hud.hovered_select_option = -1;
+                    } else if (HighwayRenderer::PracticeHitboxes::kToggleBtn.contains(cx, cy)) {
+                        if (hud.practice_mode) {
+                            applySpeedPercent(100, true);
+                        } else {
+                            applySpeedPercent(std::clamp(hud.practice_speed_pct, 25, 95), true);
+                        }
+                    } else if (HighwayRenderer::PracticeHitboxes::kWaitBtn.contains(cx, cy)) {
+                        hud.wait_for_note = !hud.wait_for_note;
+                        if (!hud.wait_for_note) {
+                            stretcher.setWaitForNoteFreeze(false);
+                            if (wait_paused_bitwig) {
+                                wait_paused_bitwig = false;
+                                std::thread([&bitwig_rpc]() { bitwig_rpc.setPlaying(true, nullptr); }).detach();
+                            }
+                        }
+                        showToast(hud.wait_for_note ? "WAIT-FOR-NOTE: ON" : "WAIT-FOR-NOTE: OFF");
+                    } else if (HighwayRenderer::CoachHitboxes::kDiResetBtn.contains(cx, cy) ||
+                               HighwayRenderer::CoachHitboxes::kDiMeterBar.contains(cx, cy)) {
+                        reset_live_di_peak(local_di_state);
+                        hud.di_peak_hold_dbfs = -120.0;
+                        hud.di_clipped_count = 0;
+                        if (!active_ipc_sock.empty()) {
+                            std::string sock_copy = active_ipc_sock;
+                            std::thread([sock_copy]() { sendResetDiPeakToClapSocket(sock_copy); }).detach();
+                        }
+                        showToast("DI PEAK HOLD & CLIP COUNTER RESET");
+                    } else if (HighwayRenderer::CoachHitboxes::kComperToggleBtn.contains(cx, cy)) {
+                        setActiveViewMode(hud.show_comper_overlay ? 0 : 1);
+                    } else if (HighwayRenderer::CoachHitboxes::kQuickPunchInBtn.contains(cx, cy)) {
+                        const RiffBarAudit* worst = nullptr;
+                        for (const auto& ba : hud.bar_audits) {
+                            if (ba.verdict == "REDO_PUNCH_IN" || ba.verdict == "TIGHTEN") {
+                                if (!worst ||
+                                    (ba.verdict == "REDO_PUNCH_IN" && worst->verdict != "REDO_PUNCH_IN") ||
+                                    (ba.verdict == worst->verdict && ba.technique_score < worst->technique_score)) {
+                                    worst = &ba;
+                                }
+                            }
+                        }
+                        if (worst) {
+                            triggerPunchInRedo(*worst);
+                        } else {
+                            setActiveViewMode(1);
+                        }
                     } else {
                         // Clickable Zone B Bar Tiles -> 1-click Punch-In Redo on flagged REDO/TIGHTEN bars!
                         const int bpb_c = std::max(1, chart.beats_per_bar);
@@ -1045,8 +1288,7 @@ int main(int argc, char** argv) {
                                     triggerPunchInRedo(*hit_ba);
                                 } else {
                                     hud.selected_comp_bar = ti;
-                                    hud.show_comper_overlay = true;
-                                    refreshComperHudState();
+                                    setActiveViewMode(1);
                                 }
                                 break;
                             }
@@ -1054,21 +1296,25 @@ int main(int argc, char** argv) {
                     }
                 }
             } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
+                ui_dirty = true;
                 SDL_Keycode key = ev.key.key;
                 SDL_Keymod mod = ev.key.mod;
 
                 if (key == SDLK_Q) {
                     running = false;
                 } else if (key == SDLK_ESCAPE) {
-                    if (hud.show_help_overlay) hud.show_help_overlay = false;
+                    if (hud.open_select != HighwayHudState::SelectId::None) {
+                        hud.open_select = HighwayHudState::SelectId::None;
+                        hud.hovered_select_option = -1;
+                    } else if (hud.show_help_overlay) hud.show_help_overlay = false;
+                    else if (hud.tuner_focus) hud.tuner_focus = false;
                     else if (hud.show_comper_overlay) hud.show_comper_overlay = false;
                     else running = false;
                 } else if (key == SDLK_G) {
-                    hud.show_comper_overlay = !hud.show_comper_overlay;
-                    if (hud.show_comper_overlay) refreshComperHudState();
+                    setActiveViewMode(hud.show_comper_overlay ? 0 : 1);
                 } else if (key == SDLK_QUESTION || key == SDLK_F1 ||
                            (key == SDLK_SLASH && (mod & SDL_KMOD_SHIFT))) {
-                    hud.show_help_overlay = !hud.show_help_overlay;
+                    setActiveViewMode(hud.show_help_overlay ? 0 : 3);
                 } else if (key == SDLK_SPACE) {
                     bool target_play = !hud.is_playing;
                     hud.is_playing = target_play;
@@ -1121,27 +1367,14 @@ int main(int argc, char** argv) {
                     showToast(hud.invert_strings ? "STRING ORDER: TAB (LOW-E BOTTOM)"
                                                  : "STRING ORDER: ROCKSMITH (LOW-E TOP)");
                 } else if (key == SDLK_T) {
-                    hud.tuner_focus = !hud.tuner_focus;
-                    showToast(hud.tuner_focus ? "TUNER FOCUS: ON" : "TUNER FOCUS: OFF");
+                    setActiveViewMode(hud.tuner_focus ? 0 : 2);
+                    showToast(hud.tuner_focus ? "PRECISION TUNER: ON" : "PRECISION TUNER: OFF");
                 } else if (key == SDLK_M) {
                     hud.recomp_replace_mode = !hud.recomp_replace_mode;
                     showToast(hud.recomp_replace_mode ? "DROP-COMP: REPLACE OLD CLIP"
                                                       : "DROP-COMP: LAYER NEW CLIP");
                 } else if (key == SDLK_C) {
-                    CompStitchResult sres{};
-                    std::string wav_out = "/tmp/nova-riff-comp.wav";
-                    if (comper.stitchAndWriteWav24(wav_out, nullptr, sres) && sres.ok) {
-                        std::string trk = active_track_name;
-                        double ls = hud.loop_start_beat;
-                        double le = hud.loop_end_beat;
-                        bool repl = hud.recomp_replace_mode;
-                        showToast("DROPPING STITCHED COMP TO BITWIG...");
-                        std::thread([wav_out, trk, ls, le, repl]() {
-                            BitwigRpcClient::triggerCliDropComp(wav_out, trk, ls, le, repl, nullptr, nullptr);
-                        }).detach();
-                    } else {
-                        showToast("NO RECORDED LOOP PASSES YET TO COMP");
-                    }
+                    triggerDropComp();
                 }
             }
         }
@@ -1483,11 +1716,29 @@ int main(int argc, char** argv) {
                               raw_peak_dbfs, dt, hud.wall_time_sec, hud);
 
         HighwayRenderer::updateSmoothFretCamera(chart, hud, dt, false);
+        HighwayRenderer::updateUiAnimations(chart, hud, dt, false);
 
-        int vw = 1440, vh = 900;
-        SDL_GetWindowSizeInPixels(win, &vw, &vh);
-        renderer.renderOpenGLFrame(vw, vh, chart, hud, theme);
-        SDL_GL_SwapWindow(win);
+        // Smart idle throttling: full 60-240fps VSync during playback/live pitch/UI animation,
+        // near-zero idle CPU/GPU when paused & settled!
+        const bool toast_active = (!hud.status_toast.empty() && hud.wall_time_sec < hud.status_toast_until_sec);
+        const bool spark_active = !hud.hit_sparks.empty() &&
+                                  (hud.wall_time_sec - hud.hit_sparks.back().spawned_sec <= 0.70);
+        const bool live_signal = hud.pitch_detected || (hud.input_peak_dbfs > -54.0);
+        const bool anim_active = HighwayRenderer::hasActiveUiAnimations(hud);
+        const bool active_frame = hud.is_playing || live_signal || spark_active || toast_active ||
+                                  anim_active || ui_dirty;
+
+        if (active_frame || (hud.wall_time_sec - last_render_wall_sec) >= 0.12) {
+            int vw = 1440, vh = 900;
+            SDL_GetWindowSizeInPixels(win, &vw, &vh);
+            renderer.renderOpenGLFrame(vw, vh, chart, hud, theme);
+            SDL_GL_SwapWindow(win);
+            last_render_wall_sec = hud.wall_time_sec;
+            ui_dirty = false;
+        } else {
+            // Completely idle: sleep briefly (waking immediately on any SDL input event)
+            SDL_WaitEventTimeout(nullptr, 25);
+        }
     }
 
     comper.wait_for_pending_audits();

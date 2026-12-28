@@ -350,12 +350,13 @@ struct Canvas {
         }
     }
 
-    static float sdRoundedBox(float px_f, float py_f, float cx, float cy, float hw, float hh, float rad) {
+    static inline float sdRoundedBox(float px_f, float py_f, float cx, float cy, float hw, float hh, float rad) {
         float qx = std::fabs(px_f - cx) - (hw - rad);
         float qy = std::fabs(py_f - cy) - (hh - rad);
-        float ox = std::max(qx, 0.0f);
-        float oy = std::max(qy, 0.0f);
-        return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - rad;
+        if (qx > 0.0f && qy > 0.0f) {
+            return std::sqrt(qx * qx + qy * qy) - rad;
+        }
+        return std::max(qx, qy) - rad;
     }
 
     void fillRoundedRect(float x, float y, float rw, float rh, float radius, ColorRGBA fill,
@@ -665,6 +666,54 @@ struct Canvas {
 
     void drawChar(int x, int y, char ch, ColorRGBA col, int scale, bool shadow) {
         const Glyph8x12& g = getGlyph(ch);
+        if (scale == 1 && x >= 0 && y >= 0 && x + 9 < w && y + 13 < h) {
+            if (shadow) {
+                const uint32_t sa = (static_cast<uint32_t>(col.a) * 170u) / 255u;
+                const uint32_t sinv = 255u - sa;
+                for (int row = 0; row < 12; ++row) {
+                    uint8_t bits = g[static_cast<size_t>(row)];
+                    if (!bits) continue;
+                    uint8_t* row_ptr = px + (static_cast<size_t>(y + row + 1) * static_cast<size_t>(w) + static_cast<size_t>(x + 1)) * 4;
+                    for (int bit = 0; bit < 8; ++bit) {
+                        if (bits & (0x80u >> bit)) {
+                            uint8_t* dst = row_ptr + bit * 4;
+                            dst[0] = static_cast<uint8_t>((dst[0] * sinv + 127u) / 255u);
+                            dst[1] = static_cast<uint8_t>((dst[1] * sinv + 127u) / 255u);
+                            dst[2] = static_cast<uint8_t>((dst[2] * sinv + 127u) / 255u);
+                        }
+                    }
+                }
+            }
+            const uint32_t ca = col.a;
+            const uint32_t cinv = 255u - ca;
+            const uint32_t cra = col.r * ca + 127u;
+            const uint32_t cga = col.g * ca + 127u;
+            const uint32_t cba = col.b * ca + 127u;
+            for (int row = 0; row < 12; ++row) {
+                uint8_t bits = g[static_cast<size_t>(row)];
+                if (!bits) continue;
+                uint8_t* row_ptr = px + (static_cast<size_t>(y + row) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4;
+                if (ca == 255u) {
+                    for (int bit = 0; bit < 8; ++bit) {
+                        if (bits & (0x80u >> bit)) {
+                            uint8_t* dst = row_ptr + bit * 4;
+                            dst[0] = col.r; dst[1] = col.g; dst[2] = col.b; dst[3] = 255;
+                        }
+                    }
+                } else {
+                    for (int bit = 0; bit < 8; ++bit) {
+                        if (bits & (0x80u >> bit)) {
+                            uint8_t* dst = row_ptr + bit * 4;
+                            dst[0] = static_cast<uint8_t>((cra + dst[0] * cinv) / 255u);
+                            dst[1] = static_cast<uint8_t>((cga + dst[1] * cinv) / 255u);
+                            dst[2] = static_cast<uint8_t>((cba + dst[2] * cinv) / 255u);
+                            dst[3] = 255;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if (shadow) {
             ColorRGBA sh{0, 0, 0, static_cast<uint8_t>((col.a * 170) / 255)};
             for (int row = 0; row < 12; ++row) {
@@ -732,6 +781,175 @@ struct Canvas {
     void drawCheckIcon(float cx, float cy, float sz, ColorRGBA col) {
         drawLineAA(cx - sz * 0.45f, cy + sz * 0.05f, cx - sz * 0.10f, cy + sz * 0.40f, 2.2f, col);
         drawLineAA(cx - sz * 0.10f, cy + sz * 0.40f, cx + sz * 0.50f, cy - sz * 0.35f, 2.2f, col);
+    }
+
+    // Smoothly morphing chevron: open_t=0 -> down 'v', open_t=1 -> up '^'
+    void drawChevron(float cx, float cy, float sz, ColorRGBA col, float open_t = 0.0f) {
+        float dir = 1.0f - 2.0f * std::clamp(open_t, 0.0f, 1.0f);
+        float hw = sz * 0.50f;
+        float hh = sz * 0.30f * dir;
+        drawLineAA(cx - hw, cy - hh, cx, cy + hh, 1.9f, col);
+        drawLineAA(cx + hw, cy - hh, cx, cy + hh, 1.9f, col);
+    }
+
+    // Crisp minimalist vector star icon for Loop Comper pass rating
+    void drawStarIcon(float cx, float cy, float r, ColorRGBA col, bool filled) {
+        constexpr float kPi = 3.14159265f;
+        float ox[5], oy[5], ix[5], iy[5];
+        for (int i = 0; i < 5; ++i) {
+            float a_out = -0.5f * kPi + static_cast<float>(i) * (2.0f * kPi / 5.0f);
+            float a_in = a_out + (kPi / 5.0f);
+            ox[i] = cx + std::cos(a_out) * r;
+            oy[i] = cy + std::sin(a_out) * r;
+            ix[i] = cx + std::cos(a_in) * (r * 0.44f);
+            iy[i] = cy + std::sin(a_in) * (r * 0.44f);
+        }
+        if (filled) {
+            fillCircleAA(cx, cy, r * 0.48f, col);
+            for (int i = 0; i < 5; ++i) {
+                int prev = (i + 4) % 5;
+                fillQuadAA({ox[i], oy[i]}, {ix[i], iy[i]}, {cx, cy}, {ix[prev], iy[prev]}, col);
+            }
+        } else {
+            for (int i = 0; i < 5; ++i) {
+                int prev = (i + 4) % 5;
+                drawLineAA(ix[prev], iy[prev], ox[i], oy[i], 1.5f, col);
+                drawLineAA(ox[i], oy[i], ix[i], iy[i], 1.5f, col);
+            }
+        }
+    }
+
+    // Crisp minimalist vector trash/exclude icon
+    void drawTrashIcon(float cx, float cy, float sz, ColorRGBA col) {
+        float hw = sz * 0.42f;
+        float hh = sz * 0.46f;
+        // Lid bar + handle
+        drawLineAA(cx - hw - 1.5f, cy - hh * 0.55f, cx + hw + 1.5f, cy - hh * 0.55f, 1.7f, col);
+        drawLineAA(cx - hw * 0.42f, cy - hh, cx + hw * 0.42f, cy - hh, 1.6f, col);
+        // Can body
+        drawLineAA(cx - hw * 0.85f, cy - hh * 0.45f, cx - hw * 0.68f, cy + hh, 1.6f, col);
+        drawLineAA(cx + hw * 0.85f, cy - hh * 0.45f, cx + hw * 0.68f, cy + hh, 1.6f, col);
+        drawLineAA(cx - hw * 0.68f, cy + hh, cx + hw * 0.68f, cy + hh, 1.6f, col);
+        // Inner vertical ribs
+        drawLineAA(cx - hw * 0.25f, cy - hh * 0.15f, cx - hw * 0.22f, cy + hh * 0.68f, 1.3f, col.withAlpha(200));
+        drawLineAA(cx + hw * 0.25f, cy - hh * 0.15f, cx + hw * 0.22f, cy + hh * 0.68f, 1.3f, col.withAlpha(200));
+    }
+
+    // Crisp vector Play triangle or Pause dual bars
+    void drawPlayPauseIcon(float cx, float cy, float sz, ColorRGBA col, bool is_playing) {
+        if (is_playing) {
+            float bw = std::max(2.6f, sz * 0.28f);
+            float bh = sz * 0.92f;
+            float gap = sz * 0.24f;
+            fillRoundedRect(cx - gap * 0.5f - bw, cy - bh * 0.5f, bw, bh, 1.2f, col);
+            fillRoundedRect(cx + gap * 0.5f, cy - bh * 0.5f, bw, bh, 1.2f, col);
+        } else {
+            float hw = sz * 0.45f;
+            float hh = sz * 0.50f;
+            fillQuadAA({cx - hw * 0.8f, cy - hh},
+                       {cx + hw, cy},
+                       {cx + hw, cy + 0.1f},
+                       {cx - hw * 0.8f, cy + hh},
+                       col);
+        }
+    }
+
+    // Ultra-fast full-canvas dark backdrop scrim (single flat loop, ~0.2ms for 1440x900)
+    void fillScrim(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (a == 0) return;
+        const uint32_t ua = a;
+        const uint32_t inv = 255u - ua;
+        const uint32_t ra = static_cast<uint32_t>(r) * ua + 127u;
+        const uint32_t ga = static_cast<uint32_t>(g) * ua + 127u;
+        const uint32_t ba = static_cast<uint32_t>(b) * ua + 127u;
+        const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+        uint8_t* dst = px;
+        for (size_t i = 0; i < total; ++i) {
+            dst[0] = static_cast<uint8_t>((ra + dst[0] * inv) / 255u);
+            dst[1] = static_cast<uint8_t>((ga + dst[1] * inv) / 255u);
+            dst[2] = static_cast<uint8_t>((ba + dst[2] * inv) / 255u);
+            dst += 4;
+        }
+    }
+
+    // Soft multi-layer elevation shadow for modals & floating Select dropdown popovers
+    void fillSoftShadow(float x, float y, float rw, float rh, float radius, float alpha_scale = 1.0f) {
+        alpha_scale = std::clamp(alpha_scale, 0.0f, 1.0f);
+        if (alpha_scale <= 0.01f) return;
+        fillRoundedRect(x - 4.0f, y + 8.0f, rw + 8.0f, rh + 6.0f, radius + 5.0f,
+                        ColorRGBA{0, 0, 0, static_cast<uint8_t>(68.0f * alpha_scale)});
+        fillRoundedRect(x - 1.0f, y + 3.0f, rw + 2.0f, rh + 3.0f, radius + 2.0f,
+                        ColorRGBA{0, 0, 0, static_cast<uint8_t>(105.0f * alpha_scale)});
+    }
+
+    // Apple-style frosted glass surface with 1px inner top specular highlight
+    void fillGlassCard(float x, float y, float rw, float rh, float radius,
+                       ColorRGBA fill, ColorRGBA border, float border_w = 1.1f,
+                       float hover_t = 0.0f, uint8_t sheen_a = 30) {
+        ColorRGBA f = (hover_t > 0.01f) ? ColorRGBA::lerp(fill, fill.brighten(1.22f), hover_t) : fill;
+        ColorRGBA b = (hover_t > 0.01f) ? ColorRGBA::lerp(border, border.brighten(1.30f), hover_t) : border;
+        fillRoundedRect(x, y, rw, rh, radius, f, b, border_w);
+        if (sheen_a > 0 && rw > radius * 2.0f + 6.0f) {
+            int sy = static_cast<int>(std::round(y + 1.5f));
+            int sx0 = std::max(0, static_cast<int>(std::ceil(x + radius)));
+            int sx1 = std::min(w - 1, static_cast<int>(std::floor(x + rw - radius)));
+            if (sy >= 0 && sy < h && sx0 <= sx1) {
+                const uint32_t a = static_cast<uint32_t>(std::min<int>(255, sheen_a + static_cast<int>(hover_t * 24.0f)));
+                const uint32_t inv = 255u - a;
+                const uint32_t hi = 255u * a + 127u;
+                uint8_t* dst = px + (static_cast<size_t>(sy) * static_cast<size_t>(w) + static_cast<size_t>(sx0)) * 4;
+                for (int sx = sx0; sx <= sx1; ++sx) {
+                    dst[0] = static_cast<uint8_t>((hi + dst[0] * inv) / 255u);
+                    dst[1] = static_cast<uint8_t>((hi + dst[1] * inv) / 255u);
+                    dst[2] = static_cast<uint8_t>((hi + dst[2] * inv) / 255u);
+                    dst += 4;
+                }
+            }
+        }
+    }
+
+    // Apple iOS/macOS sliding pill toggle switch (t in 0..1)
+    void drawToggleSwitch(float x, float y, float rw, float rh, float t,
+                          ColorRGBA on_col, ColorRGBA off_col, ColorRGBA border_col) {
+        t = std::clamp(t, 0.0f, 1.0f);
+        float rad = rh * 0.5f;
+        ColorRGBA track = ColorRGBA::lerp(off_col, on_col, t);
+        ColorRGBA bd = ColorRGBA::lerp(border_col, on_col.brighten(1.25f), t);
+        fillRoundedRect(x, y, rw, rh, rad, track, bd, 1.1f);
+        float thumb_r = rad - 3.0f;
+        float thumb_cx = (x + rad) + (rw - 2.0f * rad) * t;
+        float thumb_cy = y + rad;
+        fillCircleAA(thumb_cx, thumb_cy + 1.0f, thumb_r, ColorRGBA{0, 0, 0, 58});
+        fillCircleAA(thumb_cx, thumb_cy, thumb_r, ColorRGBA{248, 250, 255, 252},
+                     ColorRGBA{255, 255, 255, 200}, 0.8f);
+    }
+
+    // Styled Apple-grade Select dropdown trigger (readable label + optional dot + rotating chevron)
+    void drawSelectControl(float x, float y, float rw, float rh,
+                           std::string_view label, ColorRGBA text_col,
+                           ColorRGBA accent_col, const OmarchyTheme& theme,
+                           bool is_open, bool is_hovered, float open_t,
+                           ColorRGBA dot_col = {0, 0, 0, 0}) {
+        float h_amt = is_open ? 1.0f : (is_hovered ? 0.85f : 0.0f);
+        ColorRGBA bg = is_open ? ColorRGBA::lerp(theme.bg_panel_elev, accent_col, 0.16f).withAlpha(248)
+                               : theme.bg_panel_elev.withAlpha(242);
+        ColorRGBA bd = is_open ? accent_col.brighten(1.15f)
+                               : (is_hovered ? accent_col.withAlpha(200) : theme.border_subtle);
+        fillGlassCard(x, y, rw, rh, 8.0f, bg, bd, is_open ? 1.5f : 1.1f, h_amt, 32);
+
+        int tx = static_cast<int>(x + 10.0f);
+        int text_max_w = static_cast<int>(rw - 30.0f);
+        if (dot_col.a > 0) {
+            fillCircleAA(x + 13.0f, y + rh * 0.5f, 3.8f, dot_col);
+            tx += 12;
+            text_max_w -= 12;
+        }
+        int ty = static_cast<int>(std::round(y + (rh - 12.0f) * 0.5f));
+        drawTextClipped(tx, ty, std::max(16, text_max_w), label, text_col, 1, is_open);
+
+        ColorRGBA chev_col = is_open ? accent_col.brighten(1.3f)
+                                     : (is_hovered ? theme.fg_primary : theme.fg_muted);
+        drawChevron(x + rw - 14.0f, y + rh * 0.5f, 7.5f, chev_col, is_open ? open_t : 0.0f);
     }
 
     void fillCircleAA(float cx, float cy, float radius, ColorRGBA fill,
@@ -920,6 +1138,329 @@ std::string HighwayRenderer::friendlyAmpRigName(std::string_view rig_slug) {
     return out;
 }
 
+std::vector<HighwayRenderer::TuningPreset> HighwayRenderer::tuningPresetsForInstrument(bool is_bass) {
+    if (is_bass) {
+        return {
+            {"e_std", "E Standard (EADG)", "E Standard (EADG)", {40, 45, 50, 55}},
+            {"drop_d", "Drop D (DADG)", "Drop D (DADG)", {38, 45, 50, 55}},
+            {"eb_std", "Eb Standard (Eb Ab Db Gb)", "Eb Standard", {39, 44, 49, 54}},
+            {"d_std", "D Standard (DGCF)", "D Standard (DGCF)", {38, 43, 48, 53}},
+        };
+    }
+    return {
+        {"e_std", "E Standard (EADGBE)", "E Standard (EADGBE)", {40, 45, 50, 55, 59, 64}},
+        {"drop_d", "Drop D (DADGBE)", "Drop D (DADGBE)", {38, 45, 50, 55, 59, 64}},
+        {"eb_std", "Eb Standard (Half Down)", "Eb Standard", {39, 44, 49, 54, 58, 63}},
+        {"d_std", "D Standard (DGCFAD)", "D Standard (DGCFAD)", {38, 43, 48, 53, 57, 62}},
+        {"dadgad", "DADGAD (Open Dsus4)", "DADGAD", {38, 45, 50, 55, 57, 62}},
+    };
+}
+
+std::string HighwayRenderer::tuningShortLabel(const RiffChart& chart) {
+    const bool is_bass = (chart.instrument == "bass" || chart.strings == 4);
+    const auto presets = tuningPresetsForInstrument(is_bass);
+    for (const auto& p : presets) {
+        if (chart.tuning == p.midi_notes) return p.short_label;
+    }
+    if (!chart.tuning.empty()) {
+        std::string s = "Custom (";
+        static const char* kPc[12] = {"C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"};
+        for (size_t i = 0; i < chart.tuning.size(); ++i) {
+            int pc = ((chart.tuning[i] % 12) + 12) % 12;
+            s += kPc[pc];
+        }
+        s += ")";
+        return s;
+    }
+    return is_bass ? "E Standard (EADG)" : "E Standard (EADGBE)";
+}
+
+bool HighwayRenderer::applyTuningPreset(RiffChart& chart, std::string_view preset_id) {
+    const bool is_bass = (chart.instrument == "bass" || chart.strings == 4);
+    const auto presets = tuningPresetsForInstrument(is_bass);
+    for (const auto& p : presets) {
+        if (p.id == preset_id) {
+            chart.tuning = p.midi_notes;
+            for (auto& ev : chart.events) {
+                ev.pitches.clear();
+                for (int s = 0; s < chart.strings && s < static_cast<int>(ev.frets.size()); ++s) {
+                    if (ev.frets[static_cast<size_t>(s)] >= 0) {
+                        ev.pitches.push_back(chart.tuning[static_cast<size_t>(s)] + ev.frets[static_cast<size_t>(s)]);
+                    }
+                }
+            }
+            for (auto& ev : chart.full_difficulty_events) {
+                ev.pitches.clear();
+                for (int s = 0; s < chart.strings && s < static_cast<int>(ev.frets.size()); ++s) {
+                    if (ev.frets[static_cast<size_t>(s)] >= 0) {
+                        ev.pitches.push_back(chart.tuning[static_cast<size_t>(s)] + ev.frets[static_cast<size_t>(s)]);
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string HighwayRenderer::activeAmpRigSlug(const HighwayHudState& state, bool is_bass) {
+    if (!state.selected_amp_rig_override.empty()) return state.selected_amp_rig_override;
+    if (!state.latest_amp_rig.empty()) return state.latest_amp_rig;
+    return is_bass ? "bass_pop_punk_pick" : "guitar_cheerleader_punk";
+}
+
+HighwayRenderer::UiRect HighwayRenderer::selectTriggerRect(HighwayHudState::SelectId id) noexcept {
+    switch (id) {
+        case HighwayHudState::SelectId::Instrument:    return SelectHitboxes::kInstrument;
+        case HighwayHudState::SelectId::Tuning:        return SelectHitboxes::kTuning;
+        case HighwayHudState::SelectId::StringView:    return SelectHitboxes::kStringView;
+        case HighwayHudState::SelectId::DropMode:      return SelectHitboxes::kDropMode;
+        case HighwayHudState::SelectId::AmpRig:        return SelectHitboxes::kAmpRig;
+        case HighwayHudState::SelectId::PracticeSpeed: return SelectHitboxes::kPracticeSpeed;
+        case HighwayHudState::SelectId::Difficulty:    return SelectHitboxes::kDifficulty;
+        case HighwayHudState::SelectId::ComperFilter:  return SelectHitboxes::kComperFilter;
+        case HighwayHudState::SelectId::ComperSort:    return SelectHitboxes::kComperSort;
+        case HighwayHudState::SelectId::TunerTuning:   return SelectHitboxes::kTunerTuning;
+        case HighwayHudState::SelectId::None:
+        default:                                       return UiRect{};
+    }
+}
+
+std::vector<HighwayRenderer::SelectOption> HighwayRenderer::selectOptions(HighwayHudState::SelectId id,
+                                                                          const RiffChart& chart,
+                                                                          const HighwayHudState& state) {
+    const bool is_bass = (chart.instrument == "bass" || chart.strings == 4);
+    const int eff_spd = (state.active_speed_pct > 0) ? state.active_speed_pct : chart.speed_pct;
+    switch (id) {
+        case HighwayHudState::SelectId::Instrument:
+            return {
+                {"6-Str Guitar", "guitar", 6, !is_bass},
+                {"4-Str Bass", "bass", 4, is_bass},
+            };
+        case HighwayHudState::SelectId::Tuning:
+        case HighwayHudState::SelectId::TunerTuning: {
+            std::vector<SelectOption> out;
+            const auto presets = tuningPresetsForInstrument(is_bass);
+            for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
+                const auto& p = presets[static_cast<size_t>(i)];
+                out.push_back(SelectOption{p.label, p.id, i, chart.tuning == p.midi_notes});
+            }
+            return out;
+        }
+        case HighwayHudState::SelectId::StringView:
+            return {
+                {"Rocksmith (E Top)", "rocksmith", 0, !state.invert_strings},
+                {"Tablature (E Bot)", "tab", 1, state.invert_strings},
+            };
+        case HighwayHudState::SelectId::DropMode:
+            return {
+                {"Replace Loop Clip", "replace", 1, state.recomp_replace_mode},
+                {"Layer New Clip", "layer", 0, !state.recomp_replace_mode},
+            };
+        case HighwayHudState::SelectId::AmpRig: {
+            std::vector<SelectOption> out;
+            out.push_back(SelectOption{"Auto Fit (Auditor)", "", 0, state.selected_amp_rig_override.empty()});
+            if (is_bass) {
+                const std::array<const char*, 4> slugs = {{
+                    "bass_pop_punk_pick", "bass_warm_finger_pocket",
+                    "bass_gritty_ampeg_drive", "bass_sub_blend"
+                }};
+                for (int i = 0; i < 4; ++i) {
+                    out.push_back(SelectOption{friendlyAmpRigName(slugs[static_cast<size_t>(i)]),
+                                               slugs[static_cast<size_t>(i)], i + 1,
+                                               state.selected_amp_rig_override == slugs[static_cast<size_t>(i)]});
+                }
+            } else {
+                const std::array<const char*, 4> slugs = {{
+                    "guitar_cheerleader_punk", "guitar_crash_rock",
+                    "guitar_clean_indie_sparkle", "guitar_ambient_shimmer"
+                }};
+                for (int i = 0; i < 4; ++i) {
+                    out.push_back(SelectOption{friendlyAmpRigName(slugs[static_cast<size_t>(i)]),
+                                               slugs[static_cast<size_t>(i)], i + 1,
+                                               state.selected_amp_rig_override == slugs[static_cast<size_t>(i)]});
+                }
+            }
+            return out;
+        }
+        case HighwayHudState::SelectId::PracticeSpeed: {
+            const std::array<std::pair<int, const char*>, 7> spds = {{
+                {50, "50%  Half Speed"},
+                {65, "65%  Slow Drill"},
+                {75, "75%  Practice"},
+                {85, "85%  Tight Groove"},
+                {95, "95%  Near Tempo"},
+                {100, "100% Full Speed"},
+                {110, "110% Push Tempo"},
+            }};
+            std::vector<SelectOption> out;
+            out.reserve(spds.size());
+            for (const auto& [pct, lbl] : spds) {
+                out.push_back(SelectOption{lbl, std::to_string(pct), pct, std::abs(eff_spd - pct) <= 2});
+            }
+            return out;
+        }
+        case HighwayHudState::SelectId::Difficulty: {
+            const std::array<const char*, 5> lvls = {{
+                "1/5  Roots Only",
+                "2/5  Essential",
+                "3/5  Solid Riff",
+                "4/5  Pro Voicings",
+                "5/5  Master Full",
+            }};
+            std::vector<SelectOption> out;
+            out.reserve(5);
+            for (int i = 0; i < 5; ++i) {
+                out.push_back(SelectOption{lvls[static_cast<size_t>(i)], std::to_string(i + 1), i + 1,
+                                           chart.difficulty == (i + 1)});
+            }
+            return out;
+        }
+        case HighwayHudState::SelectId::ComperFilter:
+            return {
+                {"All Passes", "all", 0, state.comper_filter_mode == 0},
+                {"Starred Only", "starred", 1, state.comper_filter_mode == 1},
+                {"Clean (KEEP)", "clean", 2, state.comper_filter_mode == 2},
+                {"Needs Redo", "redo", 3, state.comper_filter_mode == 3},
+            };
+        case HighwayHudState::SelectId::ComperSort:
+            return {
+                {"Pass Order", "pass", 0, state.comper_sort_mode == 0},
+                {"Highest Tech", "tech", 1, state.comper_sort_mode == 1},
+                {"Highest DI", "di", 2, state.comper_sort_mode == 2},
+            };
+        case HighwayHudState::SelectId::None:
+        default:
+            return {};
+    }
+}
+
+HighwayRenderer::UiRect HighwayRenderer::selectMenuRect(HighwayHudState::SelectId id,
+                                                        size_t option_count,
+                                                        bool* out_opens_upward) noexcept {
+    if (id == HighwayHudState::SelectId::None || option_count == 0) {
+        if (out_opens_upward) *out_opens_upward = false;
+        return UiRect{};
+    }
+    const UiRect trig = selectTriggerRect(id);
+    const float row_h = 30.0f;
+    const float pad = 6.0f;
+    const float menu_h = pad * 2.0f + static_cast<float>(option_count) * row_h;
+    const float menu_w = std::max(trig.w, (id == HighwayHudState::SelectId::Instrument) ? 166.0f
+                                        : (id == HighwayHudState::SelectId::Tuning ? 248.0f : trig.w));
+    float mx = std::clamp(trig.x, 12.0f, 1428.0f - menu_w);
+    bool open_up = (trig.y + trig.h + 6.0f + menu_h > 888.0f);
+    float my = open_up ? std::max(12.0f, trig.y - 6.0f - menu_h) : (trig.y + trig.h + 6.0f);
+    if (out_opens_upward) *out_opens_upward = open_up;
+    return UiRect{mx, my, menu_w, menu_h};
+}
+
+HighwayRenderer::UiRect HighwayRenderer::selectOptionRect(HighwayHudState::SelectId id,
+                                                          size_t option_count,
+                                                          size_t option_idx) noexcept {
+    const UiRect menu = selectMenuRect(id, option_count, nullptr);
+    const float row_h = 30.0f;
+    const float pad = 6.0f;
+    return UiRect{menu.x + 5.0f, menu.y + pad + static_cast<float>(option_idx) * row_h + 1.0f,
+                  menu.w - 10.0f, row_h - 2.0f};
+}
+
+void HighwayRenderer::updateUiAnimations(const RiffChart& /*chart*/,
+                                         HighwayHudState& state,
+                                         double dt_sec,
+                                         bool snap) noexcept {
+    auto& a = state.ui_anim;
+    const int active_mode = state.show_help_overlay ? 3
+                            : (state.tuner_focus ? 2
+                            : (state.show_comper_overlay ? 1 : 0));
+    const UiRect target_seg = (active_mode == 3) ? HeaderHitboxes::kModeKeys
+                              : (active_mode == 2) ? HeaderHitboxes::kModeTuner
+                              : (active_mode == 1) ? HeaderHitboxes::kModeComper
+                              : HeaderHitboxes::kModeHighway;
+
+    const float tgt_prac = state.practice_mode ? 1.0f : 0.0f;
+    const float tgt_wait = state.wait_for_note ? 1.0f : 0.0f;
+    const float tgt_loop = state.is_looping ? 1.0f : 0.0f;
+    const float tgt_drop = (state.open_select != HighwayHudState::SelectId::None) ? 1.0f : 0.0f;
+    const float tgt_comp = state.show_comper_overlay ? 1.0f : 0.0f;
+    const float tgt_tun = state.tuner_focus ? 1.0f : 0.0f;
+    const float tgt_help = state.show_help_overlay ? 1.0f : 0.0f;
+    const float tgt_di = static_cast<float>(std::clamp((state.input_peak_dbfs + 48.0) / 48.0, 0.0, 1.0));
+    const float tgt_cents = static_cast<float>(std::clamp(state.detected_cents, -50.0, 50.0));
+    const float tgt_bend = static_cast<float>(std::clamp(state.active_bend_cents, 0.0, 300.0));
+
+    if (state.open_select != HighwayHudState::SelectId::None) {
+        if (a.animating_select != state.open_select) {
+            a.animating_select = state.open_select;
+            if (!snap) a.dropdown_open_t = 0.0f;
+        }
+    }
+
+    if (snap || !a.initialized) {
+        a.initialized = true;
+        a.mode_pill_x = target_seg.x;
+        a.mode_pill_w = target_seg.w;
+        a.practice_switch_t = tgt_prac;
+        a.wait_switch_t = tgt_wait;
+        a.loop_switch_t = tgt_loop;
+        a.dropdown_open_t = tgt_drop;
+        a.animating_select = state.open_select;
+        a.comper_modal_t = tgt_comp;
+        a.tuner_modal_t = tgt_tun;
+        a.help_modal_t = tgt_help;
+        a.smooth_di_bar_norm = tgt_di;
+        a.smooth_tuner_cents = tgt_cents;
+        a.smooth_bend_cents = tgt_bend;
+        a.hover_glow_t = (a.hovered_widget_id != 0) ? 1.0f : 0.0f;
+        return;
+    }
+
+    const float dt = static_cast<float>(std::clamp(dt_sec, 0.001, 0.08));
+    auto expApproach = [dt](float& cur, float tgt, float rate, float eps = 0.002f) {
+        const float k = 1.0f - std::exp(-dt * rate);
+        cur += (tgt - cur) * k;
+        if (std::fabs(tgt - cur) < eps) cur = tgt;
+    };
+
+    expApproach(a.mode_pill_x, target_seg.x, 18.0f, 0.25f);
+    expApproach(a.mode_pill_w, target_seg.w, 18.0f, 0.25f);
+    expApproach(a.practice_switch_t, tgt_prac, 18.0f);
+    expApproach(a.wait_switch_t, tgt_wait, 18.0f);
+    expApproach(a.loop_switch_t, tgt_loop, 18.0f);
+    expApproach(a.dropdown_open_t, tgt_drop, 22.0f);
+    if (state.open_select == HighwayHudState::SelectId::None && a.dropdown_open_t <= 0.005f) {
+        a.animating_select = HighwayHudState::SelectId::None;
+    }
+    expApproach(a.comper_modal_t, tgt_comp, 18.0f);
+    expApproach(a.tuner_modal_t, tgt_tun, 18.0f);
+    expApproach(a.help_modal_t, tgt_help, 18.0f);
+    expApproach(a.smooth_di_bar_norm, tgt_di, (tgt_di > a.smooth_di_bar_norm) ? 28.0f : 10.0f);
+    expApproach(a.smooth_tuner_cents, tgt_cents, 16.0f, 0.05f);
+    expApproach(a.smooth_bend_cents, tgt_bend, 18.0f, 0.2f);
+    expApproach(a.hover_glow_t, (a.hovered_widget_id != 0) ? 1.0f : 0.0f, 16.0f);
+}
+
+bool HighwayRenderer::hasActiveUiAnimations(const HighwayHudState& state) noexcept {
+    const auto& a = state.ui_anim;
+    if (!a.initialized) return true;
+    const int active_mode = state.show_help_overlay ? 3
+                            : (state.tuner_focus ? 2
+                            : (state.show_comper_overlay ? 1 : 0));
+    const UiRect target_seg = (active_mode == 3) ? HeaderHitboxes::kModeKeys
+                              : (active_mode == 2) ? HeaderHitboxes::kModeTuner
+                              : (active_mode == 1) ? HeaderHitboxes::kModeComper
+                              : HeaderHitboxes::kModeHighway;
+    if (std::fabs(a.mode_pill_x - target_seg.x) > 0.3f) return true;
+    if (std::fabs(a.practice_switch_t - (state.practice_mode ? 1.0f : 0.0f)) > 0.004f) return true;
+    if (std::fabs(a.wait_switch_t - (state.wait_for_note ? 1.0f : 0.0f)) > 0.004f) return true;
+    if (std::fabs(a.loop_switch_t - (state.is_looping ? 1.0f : 0.0f)) > 0.004f) return true;
+    if (std::fabs(a.dropdown_open_t - (state.open_select != HighwayHudState::SelectId::None ? 1.0f : 0.0f)) > 0.004f) return true;
+    if (std::fabs(a.comper_modal_t - (state.show_comper_overlay ? 1.0f : 0.0f)) > 0.004f) return true;
+    if (std::fabs(a.tuner_modal_t - (state.tuner_focus ? 1.0f : 0.0f)) > 0.004f) return true;
+    if (std::fabs(a.help_modal_t - (state.show_help_overlay ? 1.0f : 0.0f)) > 0.004f) return true;
+    return false;
+}
+
 void HighwayRenderer::updateSmoothFretCamera(const RiffChart& chart,
                                              HighwayHudState& state,
                                              double dt_sec,
@@ -1031,7 +1572,6 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
 
     const int n_strings = (chart.instrument == "bass" || chart.strings == 4) ? 4 : 6;
     const double eff_bpm = (state.live_bpm > 1.0) ? state.live_bpm : chart.bpm;
-    const double ref_base_bpm = (state.base_bpm > 1.0) ? state.base_bpm : chart.bpm;
     const int eff_spd_pct = (state.active_speed_pct > 0) ? state.active_speed_pct : chart.speed_pct;
     const bool in_practice = state.practice_mode || (eff_spd_pct <= 96);
 
@@ -1073,59 +1613,140 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     proj.num_frets = static_cast<float>(std::clamp(cam_span, 12.0, 18.0));
     proj.invert_strings = state.invert_strings;
 
+    // Resolve settled UI animation state when rendering static offscreen frames without prior updateUiAnimations()
+    HighwayHudState::UiAnimState anim = state.ui_anim;
+    if (!anim.initialized) {
+        HighwayHudState tmp_anim = state;
+        updateUiAnimations(chart, tmp_anim, 0.0, true);
+        anim = tmp_anim.ui_anim;
+    }
+
+    const bool any_modal_open = state.show_comper_overlay || state.tuner_focus || state.show_help_overlay;
+    auto isHovered = [&](const UiRect& r) -> bool {
+        if (state.open_select != HighwayHudState::SelectId::None) return false;
+        return r.contains(state.mouse_x, state.mouse_y);
+    };
+    auto isHoveredInMain = [&](const UiRect& r) -> bool {
+        if (any_modal_open || state.open_select != HighwayHudState::SelectId::None) return false;
+        return r.contains(state.mouse_x, state.mouse_y);
+    };
+    auto selectOpenT = [&](HighwayHudState::SelectId id) -> float {
+        return (anim.animating_select == id) ? anim.dropdown_open_t : 0.0f;
+    };
+
     // ========================================================================
-    // ZONE A: Top Header Bar (y: 12..64, strictly non-overlapping 3 columns)
+    // ZONE A: Apple-Style Glass Header Toolbar (y: 12..64, zero text clipping)
     // ========================================================================
-    cv.fillRoundedRect(20.0f, 12.0f, 1400.0f, 52.0f, 12.0f,
-                       theme.bg_panel.withAlpha(238), theme.border_subtle, 1.2f);
+    cv.fillGlassCard(20.0f, 12.0f, 1400.0f, 52.0f, 12.0f,
+                     theme.bg_panel.withAlpha(242), theme.border_subtle, 1.1f, 0.0f, 34);
 
-    // App badge pill
-    cv.fillRoundedRect(32.0f, 22.0f, 108.0f, 32.0f, 8.0f,
-                       theme.accent.withAlpha(230), theme.accent.brighten(1.25f), 1.0f);
-    cv.drawTextCentered(86, 32, 100, "NOVA RIFF", ColorRGBA{255, 255, 255, 255}, 1, true);
+    // Brand badge pill
+    cv.fillGlassCard(30.0f, 20.0f, 106.0f, 36.0f, 9.0f,
+                     theme.accent.withAlpha(235), theme.accent.brighten(1.25f), 1.0f, 0.0f, 55);
+    cv.drawTextCentered(83, 32, 98, "NOVA RIFF", ColorRGBA{255, 255, 255, 255}, 1, true);
 
-    // Instrument badge
-    std::string inst_tag = (n_strings == 4) ? "4-STR BASS" : "6-STR GUITAR";
-    if (!chart.tuning.empty() && chart.tuning[0] == 38) inst_tag += " DROP-D";
-    ColorRGBA inst_col = (n_strings == 4) ? theme.cyan : theme.warm;
-    cv.fillRoundedRect(148.0f, 24.0f, 136.0f, 28.0f, 7.0f,
-                       inst_col.withAlpha(48), inst_col.withAlpha(190), 1.0f);
-    cv.drawTextCentered(216, 32, 126, inst_tag, inst_col.brighten(1.25f), 1, false);
+    // Instrument Select Dropdown (replaces static badge -> instant 6-Str Guitar / 4-Str Bass switch!)
+    {
+        const auto& ir = SelectHitboxes::kInstrument;
+        const bool iopen = (state.open_select == HighwayHudState::SelectId::Instrument);
+        ColorRGBA inst_col = (n_strings == 4) ? theme.cyan : theme.warm;
+        cv.drawSelectControl(ir.x, ir.y, ir.w, ir.h,
+                             (n_strings == 4) ? "4-Str Bass" : "6-Str Guitar",
+                             inst_col.brighten(1.28f), inst_col, theme,
+                             iopen, isHovered(ir), selectOpenT(HighwayHudState::SelectId::Instrument),
+                             inst_col);
+    }
 
-    // Song Title (x: 294..565)
-    cv.drawTextClipped(296, 32, 266, chart.title, theme.fg_primary, 1, true);
+    // Two-Line Apple Song Title & Live Musical Metadata (x: 322..762 -> zero truncation!)
+    {
+        cv.drawTextClipped(322, 19, 440, chart.title, theme.fg_primary, 1, true);
+        char meta_buf[160];
+        std::string sec_name = chart.sectionNameAtBeat(state.current_beat);
+        std::snprintf(meta_buf, sizeof(meta_buf), "KEY %s  |  %.1f BPM  |  %s  |  %d%%",
+                      chart.key.c_str(), eff_bpm, sec_name.c_str(), eff_spd_pct);
+        cv.drawTextClipped(322, 39, 440, meta_buf,
+                           in_practice ? theme.warn.brighten(1.2f) : theme.fg_muted, 1, false);
+    }
 
-    // Center Musical Metadata Pill (x: 572..972)
-    cv.fillRoundedRect(572.0f, 20.0f, 400.0f, 36.0f, 9.0f,
-                       theme.bg_panel_elev, theme.border_subtle, 1.0f);
-    char meta_buf[160];
-    std::string sec_name = chart.sectionNameAtBeat(state.current_beat);
-    std::snprintf(meta_buf, sizeof(meta_buf), "KEY %s  |  %.1f BPM  |  %s",
-                  chart.key.c_str(), eff_bpm, sec_name.c_str());
-    cv.drawTextCentered(772, 32, 384, meta_buf, theme.fg_primary, 1, true);
+    // Apple-Style Sliding Segmented Mode Control (Highway | Comper | Tuner | Keys)
+    {
+        const auto& trk = HeaderHitboxes::kModeTrack;
+        cv.fillRoundedRect(trk.x, trk.y, trk.w, trk.h, 10.0f,
+                           ColorRGBA{9, 13, 24, 240}, theme.border_subtle, 1.0f);
 
-    // Right Riff Repeater / Practice Speed / Difficulty / Help Pill (x: 984..1362)
-    ColorRGBA rr_border = in_practice ? theme.warn : theme.accent.withAlpha(140);
-    ColorRGBA rr_text_col = in_practice ? theme.warn.brighten(1.25f) : theme.accent.brighten(1.3f);
-    cv.fillRoundedRect(984.0f, 20.0f, 378.0f, 36.0f, 9.0f,
-                       theme.bg_panel_elev, rr_border, in_practice ? 1.5f : 1.0f);
-    char rr_buf[160];
-    std::snprintf(rr_buf, sizeof(rr_buf), "%s %d%% | DIFF %d/5 | WAIT:%s | [?]",
-                  in_practice ? "PRAC" : "SPD",
-                  eff_spd_pct, chart.difficulty, state.wait_for_note ? "ON" : "OFF");
-    cv.drawTextCentered(1173, 32, 364, rr_buf, rr_text_col, 1, true);
+        const int active_mode = state.show_help_overlay ? 3
+                                : (state.tuner_focus ? 2
+                                : (state.show_comper_overlay ? 1 : 0));
+        // Smooth 60fps sliding active indicator pill
+        cv.fillGlassCard(anim.mode_pill_x, 23.0f, anim.mode_pill_w, 30.0f, 7.5f,
+                         theme.accent.withAlpha(88), theme.accent.brighten(1.2f), 1.2f, 0.0f, 52);
+
+        const std::array<std::pair<UiRect, const char*>, 4> segs = {{
+            {HeaderHitboxes::kModeHighway, "Highway"},
+            {HeaderHitboxes::kModeComper,  "Comper"},
+            {HeaderHitboxes::kModeTuner,   "Tuner"},
+            {HeaderHitboxes::kModeKeys,    "Keys"},
+        }};
+        for (int i = 0; i < 4; ++i) {
+            const auto& [sr, lbl] = segs[static_cast<size_t>(i)];
+            const bool is_act = (i == active_mode);
+            const bool is_hov = isHovered(sr);
+            if (!is_act && is_hov) {
+                cv.fillRoundedRect(sr.x + 1.0f, sr.y + 1.0f, sr.w - 2.0f, sr.h - 2.0f, 6.5f,
+                                   ColorRGBA{255, 255, 255, 18});
+            }
+            ColorRGBA tc = is_act ? ColorRGBA{255, 255, 255, 255}
+                                  : (is_hov ? theme.fg_primary : theme.fg_muted);
+            cv.drawTextCentered(static_cast<int>(sr.x + 0.5f * sr.w), static_cast<int>(sr.y + 9.0f),
+                                static_cast<int>(sr.w - 8.0f), lbl, tc, 1, is_act);
+        }
+    }
+
+    // Play / Pause Primary Transport Button
+    {
+        const auto& pb = HeaderHitboxes::kPlayPauseBtn;
+        const bool hov = isHovered(pb);
+        ColorRGBA pcol = state.is_playing ? theme.ok : theme.accent;
+        cv.fillGlassCard(pb.x, pb.y, pb.w, pb.h, 9.0f,
+                         pcol.withAlpha(state.is_playing ? 54 : 38),
+                         pcol.withAlpha(hov ? 245 : 195), 1.2f, hov ? 0.8f : 0.0f, 38);
+        cv.drawPlayPauseIcon(pb.x + 20.0f, pb.y + 18.0f, 11.0f, pcol.brighten(1.3f), state.is_playing);
+        cv.drawTextClipped(static_cast<int>(pb.x + 34.0f), static_cast<int>(pb.y + 12.0f), 58,
+                           state.is_playing ? "PAUSE" : "PLAY",
+                           ColorRGBA{248, 250, 252, 255}, 1, true);
+    }
+
+    // Loop Quick Toggle Pill
+    {
+        const auto& lb = HeaderHitboxes::kLoopBtn;
+        const bool hov = isHovered(lb);
+        ColorRGBA lcol = state.is_looping ? theme.cyan : theme.fg_muted;
+        cv.fillGlassCard(lb.x, lb.y, lb.w, lb.h, 9.0f,
+                         state.is_looping ? theme.cyan.withAlpha(42) : theme.bg_panel_elev,
+                         state.is_looping ? theme.cyan.withAlpha(195) : theme.border_subtle,
+                         1.1f, hov ? 0.8f : 0.0f, 30);
+        cv.fillCircleAA(lb.x + 15.0f, lb.y + 18.0f, 4.0f,
+                        state.is_looping ? theme.cyan.brighten(1.25f) : theme.fg_muted.withAlpha(120));
+        cv.drawTextClipped(static_cast<int>(lb.x + 26.0f), static_cast<int>(lb.y + 12.0f), 46,
+                           "LOOP", state.is_looping ? lcol.brighten(1.28f) : theme.fg_muted, 1, state.is_looping);
+    }
 
     // Top-Right Close Window Button [X] (x: 1370..1410, y: 20..56)
-    cv.fillRoundedRect(1370.0f, 20.0f, 40.0f, 36.0f, 9.0f,
-                       theme.danger.withAlpha(58), theme.danger.withAlpha(200), 1.2f);
-    cv.drawLineAA(1383.0f, 31.0f, 1397.0f, 45.0f, 2.2f, ColorRGBA{248, 250, 252, 245});
-    cv.drawLineAA(1397.0f, 31.0f, 1383.0f, 45.0f, 2.2f, ColorRGBA{248, 250, 252, 245});
+    {
+        const auto& xb = HeaderHitboxes::kCloseBtn;
+        const bool hov = isHovered(xb);
+        cv.fillGlassCard(xb.x, xb.y, xb.w, xb.h, 9.0f,
+                         theme.danger.withAlpha(hov ? 130 : 54),
+                         theme.danger.withAlpha(hov ? 255 : 195), 1.2f, hov ? 0.9f : 0.0f, 36);
+        cv.drawLineAA(1383.0f, 31.0f, 1397.0f, 45.0f, 2.2f, ColorRGBA{248, 250, 252, 250});
+        cv.drawLineAA(1397.0f, 31.0f, 1383.0f, 45.0f, 2.2f, ColorRGBA{248, 250, 252, 250});
+    }
 
     // ========================================================================
-    // ZONE B: Bar Mastery Strip (y: 72..140, x: 20..1420)
+    // ZONE B: Bar Mastery & Auto-Comp Strip (y: 72..140, x: 20..1420)
     // ========================================================================
-    cv.fillRoundedRect(20.0f, 72.0f, 1400.0f, 68.0f, 12.0f,
-                       theme.bg_panel.withAlpha(236), theme.border_subtle, 1.2f);
+    cv.fillGlassCard(20.0f, 72.0f, 1400.0f, 68.0f, 12.0f,
+                     theme.bg_panel.withAlpha(240), theme.border_subtle, 1.1f, 0.0f, 28);
 
     int bpb = std::max(1, chart.beats_per_bar);
     int loop_bar_start = chart.beatToBarNumber(state.loop_start_beat);
@@ -1136,16 +1757,18 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     char loop_hdr[64];
     std::snprintf(loop_hdr, sizeof(loop_hdr), "BARS %d-%d  |  PASS #%d",
                   loop_bar_start, loop_bar_start + num_loop_bars - 1, std::max(1, state.current_pass));
-    cv.drawTextClipped(36, 86, 198, loop_hdr, theme.fg_primary, 1, true);
+    cv.drawTextClipped(36, 85, 198, loop_hdr, theme.fg_primary, 1, true);
 
     char comp_hdr[64];
     std::snprintf(comp_hdr, sizeof(comp_hdr), "AUTO-COMP: %.1f%%", state.comp_score_pct);
-    cv.drawTextClipped(36, 108, 198, comp_hdr, theme.ok.brighten(1.15f), 1, true);
+    cv.drawTextClipped(36, 107, 198, comp_hdr, theme.ok.brighten(1.18f), 1, true);
+    cv.fillRoundedRect(36.0f, 124.0f, 188.0f, 5.0f, 2.5f, ColorRGBA{10, 15, 28, 225});
+    cv.fillRoundedRect(36.0f, 124.0f, 188.0f * static_cast<float>(std::clamp(state.comp_score_pct / 100.0, 0.04, 1.0)),
+                       5.0f, 2.5f, theme.ok);
 
     // Bar Mastery Tiles (x: 244..1132, computed via zoneBBarTileRect)
     int cur_bar_num = chart.beatToBarNumber(state.current_beat);
 
-    // Helper to locate a matching bar audit for loop bar tile i (0-based bar_index or beat span)
     auto findAuditForTile = [&](int tile_idx, double bar_beat0) -> const RiffBarAudit* {
         for (const auto& ba : state.bar_audits) {
             if (ba.end_beat > ba.start_beat + 0.1 &&
@@ -1189,109 +1812,133 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
             locked = it->second.locked;
         }
         bool is_cur_bar = (bnum == cur_bar_num);
+        bool hov = isHoveredInMain(tr);
 
         ColorRGBA badge_col = ba ? auditVerdictColor(ba->verdict)
                                  : (locked ? theme.ok : (pct >= 70.0 ? theme.warn : theme.fg_muted));
         ColorRGBA tile_bg = is_cur_bar ? theme.bg_panel_elev.brighten(1.22f) : theme.bg_panel_elev;
         ColorRGBA tile_border = is_cur_bar ? theme.accent : badge_col.withAlpha(185);
 
-        cv.fillRoundedRect(tx, 80.0f, tile_w_cur, 52.0f, 9.0f, tile_bg, tile_border, is_cur_bar ? 1.8f : 1.2f);
+        cv.fillGlassCard(tx, 80.0f, tile_w_cur, 52.0f, 9.0f, tile_bg, tile_border,
+                         is_cur_bar ? 1.8f : 1.15f, hov ? 0.8f : 0.0f, 28);
 
         // Progress bar inside bottom of tile
         float bar_inner_w = std::max(8.0f, tile_w_cur - 20.0f);
-        cv.fillRoundedRect(tx + 10.0f, 118.0f, bar_inner_w, 6.0f, 3.0f, ColorRGBA{10, 15, 28, 220});
+        cv.fillRoundedRect(tx + 10.0f, 118.0f, bar_inner_w, 6.0f, 3.0f, ColorRGBA{10, 15, 28, 225});
         double bar_pct_val = (pct > 0.01) ? pct : (ba ? static_cast<double>(ba->technique_score) : 0.0);
         float fill_w = bar_inner_w * static_cast<float>(std::clamp(bar_pct_val / 100.0, 0.04, 1.0));
         cv.fillRoundedRect(tx + 10.0f, 118.0f, fill_w, 6.0f, 3.0f, badge_col);
 
         char b_label[64];
         if (ba) {
-            std::snprintf(b_label, sizeof(b_label), "B%d %.0f", bnum, static_cast<double>(ba->technique_score));
+            std::snprintf(b_label, sizeof(b_label), "B%d  %.0f", bnum, static_cast<double>(ba->technique_score));
         } else if (pct > 0.01) {
             std::snprintf(b_label, sizeof(b_label), "B%d  %.0f%% %s",
                           bnum, pct, locked ? "LOCK" : "WORK");
         } else {
             std::snprintf(b_label, sizeof(b_label), "B%d  --%%", bnum);
         }
-        int label_max_w = ba ? static_cast<int>(tile_w_cur - 68.0f) : static_cast<int>(tile_w_cur - 34.0f);
+        int label_max_w = ba ? static_cast<int>(tile_w_cur - 70.0f) : static_cast<int>(tile_w_cur - 34.0f);
         cv.drawTextClipped(static_cast<int>(tx + 10.0f), 93, std::max(24, label_max_w),
-                           b_label, locked ? badge_col.brighten(1.2f) : theme.fg_primary, 1, true);
+                           b_label, locked ? badge_col.brighten(1.22f) : theme.fg_primary, 1, true);
 
         if (ba && tile_w_cur >= 92.0f) {
             ColorRGBA vcol = auditVerdictColor(ba->verdict);
-            float pw = 52.0f;
+            float pw = 54.0f;
             cv.fillRoundedRect(tx + tile_w_cur - pw - 6.0f, 87.0f, pw, 20.0f, 5.0f,
-                               vcol.withAlpha(56), vcol.brighten(1.15f), 1.1f);
+                               vcol.withAlpha(62), vcol.brighten(1.18f), 1.1f);
             cv.drawTextCentered(static_cast<int>(tx + tile_w_cur - 0.5f * pw - 6.0f), 91,
                                 static_cast<int>(pw - 4.0f), auditShortLabel(ba->verdict),
-                                vcol.brighten(1.3f), 1, false);
+                                vcol.brighten(1.32f), 1, false);
         } else if (locked && tile_w_cur >= 115.0f) {
-            cv.drawCheckIcon(tx + tile_w_cur - 18.0f, 100.0f, 11.0f, theme.ok.brighten(1.2f));
+            cv.drawCheckIcon(tx + tile_w_cur - 18.0f, 100.0f, 11.0f, theme.ok.brighten(1.22f));
         }
     }
 
-    // Right Drop-Comp Action Button Badge (x: 1146..1406)
-    cv.fillRoundedRect(1146.0f, 82.0f, 260.0f, 48.0f, 10.0f,
-                       theme.warm.withAlpha(55), theme.warm, 1.5f);
-    cv.drawTextCentered(1276, 93, 244, "PRESS [C] TO DROP COMP", theme.warm.brighten(1.25f), 1, true);
-    cv.drawTextCentered(1276, 111, 244, state.recomp_replace_mode ? "[M] REPLACE OLD CLIP: ON" : "[M] LAYER NEW CLIP",
-                        theme.fg_muted, 1, false);
+    // Right Primary Clickable Drop-Comp Action Button (x: 1146..1406)
+    {
+        const auto& db = HeaderHitboxes::kDropCompBtn;
+        const bool hov = isHovered(db);
+        cv.fillGlassCard(db.x, db.y, db.w, db.h, 10.0f,
+                         theme.warm.withAlpha(hov ? 92 : 58), theme.warm.brighten(1.1f), 1.4f,
+                         hov ? 0.7f : 0.0f, 44);
+        cv.drawTextCentered(1276, 92, 244, "DROP COMP TO DAW  [C]", ColorRGBA{255, 245, 236, 255}, 1, true);
+        cv.drawTextCentered(1276, 110, 244,
+                            state.recomp_replace_mode ? "Mode: Replace Loop Clip" : "Mode: Layer New Clip",
+                            theme.warm.brighten(1.35f), 1, false);
+    }
 
     // ========================================================================
-    // ZONE C: Left Studio Telemetry (Tuner, Bend Needle & DI Sync) x: 20..268
+    // ZONE C: Left Studio Telemetry & Rig Setup Column (x: 20..268, y: 156..842)
     // ========================================================================
-    // Card 1: Live Cents Tuner & Bend Gauge (y: 156..452)
-    cv.fillRoundedRect(20.0f, 156.0f, 248.0f, 296.0f, 12.0f,
-                       theme.bg_panel.withAlpha(235),
-                       state.tuner_focus ? theme.accent : theme.border_subtle,
-                       state.tuner_focus ? 2.0f : 1.1f);
-    cv.drawTextClipped(36, 170, 216, "LIVE TUNER & BEND", theme.fg_muted, 1, false);
+    // Card 1: Live Cents Tuner & Bend Gauge (y: 156..430, h=274)
+    cv.fillGlassCard(20.0f, 156.0f, 248.0f, 274.0f, 12.0f,
+                     theme.bg_panel.withAlpha(240),
+                     state.tuner_focus ? theme.accent : theme.border_subtle,
+                     state.tuner_focus ? 1.8f : 1.1f, 0.0f, 30);
+    cv.drawTextClipped(34, 169, 154, "LIVE TUNER", theme.fg_muted, 1, false);
+
+    // Clickable [EXPAND] pill to open Full Precision Chromatic Tuner View
+    {
+        const auto& eb = PracticeHitboxes::kTunerExpandBtn;
+        const bool hov = isHoveredInMain(eb);
+        cv.fillGlassCard(eb.x, eb.y, eb.w, eb.h, 6.0f,
+                         state.tuner_focus ? theme.accent.withAlpha(88) : theme.bg_panel_elev,
+                         state.tuner_focus ? theme.accent.brighten(1.2f) : theme.border_subtle,
+                         1.0f, hov ? 0.85f : 0.0f, 26);
+        cv.drawTextCentered(static_cast<int>(eb.x + 0.5f * eb.w), static_cast<int>(eb.y + 5.0f),
+                            static_cast<int>(eb.w - 4.0f), "FOCUS",
+                            state.tuner_focus ? ColorRGBA{255, 255, 255, 255} : theme.accent.brighten(1.25f), 1, false);
+    }
 
     // Detected Note Big Readout
+    const double disp_cents = anim.initialized ? static_cast<double>(anim.smooth_tuner_cents) : state.detected_cents;
     std::string note_str = state.pitch_detected ? state.detected_note_name : "--";
-    ColorRGBA tune_col = (std::fabs(state.detected_cents) <= 8.0) ? theme.ok
-                         : (std::fabs(state.detected_cents) <= 22.0 ? theme.warn : theme.danger);
-    cv.fillRoundedRect(36.0f, 194.0f, 92.0f, 54.0f, 9.0f,
-                       ColorRGBA{10, 15, 28, 230}, tune_col.withAlpha(180), 1.3f);
-    cv.drawTextCentered(82, 209, 84, note_str, theme.fg_primary, 2, true);
+    ColorRGBA tune_col = !state.pitch_detected ? theme.fg_muted
+                         : ((std::fabs(disp_cents) <= 8.0) ? theme.ok
+                         : (std::fabs(disp_cents) <= 22.0 ? theme.warn : theme.danger));
+    cv.fillGlassCard(34.0f, 194.0f, 88.0f, 52.0f, 9.0f,
+                     ColorRGBA{10, 15, 28, 238}, tune_col.withAlpha(190), 1.3f, 0.0f, 24);
+    cv.drawTextCentered(78, 208, 80, note_str, theme.fg_primary, 2, true);
 
     char cents_str[48];
     if (state.pitch_detected) {
-        std::snprintf(cents_str, sizeof(cents_str), "%+.1f ct", state.detected_cents);
+        std::snprintf(cents_str, sizeof(cents_str), "%+.1f ct", disp_cents);
     } else {
         std::snprintf(cents_str, sizeof(cents_str), "NO INPUT");
     }
-    cv.drawTextClipped(140, 202, 116, cents_str, tune_col.brighten(1.2f), 1, true);
-    cv.drawTextClipped(140, 224, 116,
-                       std::fabs(state.detected_cents) <= 8.0 ? "IN TUNE" :
-                       (state.detected_cents < 0.0 ? "FLAT" : "SHARP"),
+    cv.drawTextClipped(134, 202, 120, cents_str, tune_col.brighten(1.22f), 1, true);
+    cv.drawTextClipped(134, 224, 120,
+                       !state.pitch_detected ? "READY"
+                       : (std::fabs(disp_cents) <= 8.0 ? "IN TUNE" : (disp_cents < 0.0 ? "TUNE UP" : "TUNE DOWN")),
                        theme.fg_muted, 1, false);
 
-    // Horizontal Precision Cents Scale (-50 .. 0 .. +50 ct)
-    float meter_x = 36.0f;
-    float meter_w = 216.0f;
+    // Horizontal Precision Cents Scale (-50 .. 0 .. +50 ct) — ZERO label overlap!
+    float meter_x = 34.0f;
+    float meter_w = 220.0f;
     float meter_cx = meter_x + 0.5f * meter_w;
-    cv.fillRoundedRect(meter_x, 266.0f, meter_w, 26.0f, 7.0f,
-                       ColorRGBA{9, 13, 24, 240}, theme.border_subtle, 1.0f);
-    // Sweet-spot green center band
-    cv.fillRoundedRect(meter_cx - 16.0f, 269.0f, 32.0f, 20.0f, 4.0f, theme.ok.withAlpha(55));
-    cv.drawLineAA(meter_cx, 264.0f, meter_cx, 294.0f, 1.6f, theme.ok);
+    cv.fillRoundedRect(meter_x, 260.0f, meter_w, 24.0f, 7.0f,
+                       ColorRGBA{9, 13, 24, 242}, theme.border_subtle, 1.0f);
+    cv.fillRoundedRect(meter_cx - 18.0f, 263.0f, 36.0f, 18.0f, 4.0f, theme.ok.withAlpha(55));
+    cv.drawLineAA(meter_cx, 261.0f, meter_cx, 283.0f, 1.5f, theme.ok.withAlpha(210));
 
-    float needle_norm = static_cast<float>(std::clamp(state.detected_cents / 50.0, -1.0, 1.0));
-    float needle_x = meter_cx + needle_norm * (0.5f * meter_w - 10.0f);
-    cv.drawLineAA(needle_x, 262.0f, needle_x, 296.0f, 3.4f, tune_col.brighten(1.25f));
-    cv.drawTextClipped(36, 298, 54, "-50c", theme.fg_muted, 1, false);
-    cv.drawTextCentered(static_cast<int>(meter_cx), 298, 40, "0", theme.ok, 1, false);
-    cv.drawTextClipped(214, 298, 44, "+50c", theme.fg_muted, 1, false);
+    if (state.pitch_detected) {
+        float needle_norm = static_cast<float>(std::clamp(disp_cents / 50.0, -1.0, 1.0));
+        float needle_x = meter_cx + needle_norm * (0.5f * meter_w - 10.0f);
+        cv.fillRadialGlow(needle_x, 272.0f, 14.0f, 12.0f, tune_col, 0.42f);
+        cv.drawLineAA(needle_x, 258.0f, needle_x, 286.0f, 3.2f, tune_col.brighten(1.3f));
+    }
+    cv.drawTextClipped(34, 292, 54, "-50c", theme.fg_muted, 1, false);
+    cv.drawTextCentered(static_cast<int>(meter_cx), 292, 40, "0", theme.ok.brighten(1.15f), 1, false);
+    cv.drawTextClipped(214, 292, 44, "+50c", theme.fg_muted, 1, false);
 
-    // Dedicated String Bend Gauge (0 .. +100 .. +200 .. +300 ct)
-    cv.drawTextClipped(36, 328, 216, "BEND PITCH TRACKER", theme.fg_muted, 1, false);
-    cv.fillRoundedRect(36.0f, 348.0f, 216.0f, 24.0f, 6.0f,
-                       ColorRGBA{9, 13, 24, 240}, theme.border_subtle, 1.0f);
+    // Dedicated String Bend Gauge (0 .. +300 ct)
+    cv.drawTextClipped(34, 318, 220, "BEND PITCH TRACKER", theme.fg_muted, 1, false);
+    cv.fillRoundedRect(34.0f, 336.0f, 220.0f, 22.0f, 6.0f,
+                       ColorRGBA{9, 13, 24, 242}, theme.border_subtle, 1.0f);
 
-    double disp_bend = state.active_bend_cents;
+    double disp_bend = anim.initialized ? static_cast<double>(anim.smooth_bend_cents) : state.active_bend_cents;
     int tgt_bend = state.target_bend_cents;
-    // Highlight upcoming/active bend target from chart if near current beat
     if (tgt_bend <= 0) {
         for (const auto& ev : chart.events) {
             if (ev.tech == "bend" && ev.bend_cents > 0 &&
@@ -1302,62 +1949,102 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
         }
     }
     if (disp_bend > 1.0) {
-        float bw = 212.0f * static_cast<float>(std::clamp(disp_bend / 300.0, 0.0, 1.0));
-        cv.fillRoundedRect(38.0f, 350.0f, bw, 20.0f, 5.0f, theme.warm.withAlpha(210));
+        float bw = 216.0f * static_cast<float>(std::clamp(disp_bend / 300.0, 0.0, 1.0));
+        cv.fillRoundedRect(36.0f, 338.0f, bw, 18.0f, 5.0f, theme.warm.withAlpha(215));
     }
     if (tgt_bend > 0) {
-        float tx = 38.0f + 212.0f * static_cast<float>(std::clamp(tgt_bend / 300.0, 0.0, 1.0));
-        cv.drawLineAA(tx, 344.0f, tx, 376.0f, 2.4f, theme.cyan.brighten(1.25f));
+        float tx = 36.0f + 216.0f * static_cast<float>(std::clamp(tgt_bend / 300.0, 0.0, 1.0));
+        cv.drawLineAA(tx, 333.0f, tx, 361.0f, 2.3f, theme.cyan.brighten(1.25f));
     }
     char bend_lbl[64];
     if (tgt_bend > 0) {
         std::snprintf(bend_lbl, sizeof(bend_lbl), "NOW +%dc  |  TGT +%dc",
                       static_cast<int>(std::llround(disp_bend)), tgt_bend);
     } else {
-        std::snprintf(bend_lbl, sizeof(bend_lbl), "BEND +%dc (0..+300c)",
+        std::snprintf(bend_lbl, sizeof(bend_lbl), "BEND +%dc  (0..+300c)",
                       static_cast<int>(std::llround(disp_bend)));
     }
-    cv.drawTextClipped(36, 382, 216, bend_lbl, theme.warm.brighten(1.2f), 1, false);
-    cv.drawTextClipped(36, 406, 216, "[T] TUNER   [I] FLIP", theme.fg_muted, 1, false);
-    cv.drawTextClipped(36, 426, 216, state.invert_strings ? "STRINGS: LOW-E BOTTOM" : "STRINGS: LOW-E TOP",
-                       theme.accent.brighten(1.15f), 1, false);
+    cv.drawTextClipped(34, 366, 220, bend_lbl, theme.warm.brighten(1.22f), 1, false);
 
-    // Card 2: Audio Tap, Bitwig Sync & Pocket Timing (y: 466..684)
-    cv.fillRoundedRect(20.0f, 466.0f, 248.0f, 218.0f, 12.0f,
-                       theme.bg_panel.withAlpha(235), theme.border_subtle, 1.1f);
-    cv.drawTextClipped(36, 480, 216, "BITWIG SYNC & DI TAP", theme.fg_muted, 1, false);
+    // Active Tuning Chip inside Tuner Card
+    cv.fillRoundedRect(34.0f, 392.0f, 220.0f, 26.0f, 6.0f,
+                       theme.bg_panel_elev, theme.border_subtle, 1.0f);
+    cv.drawTextCentered(144, 399, 208, tuningShortLabel(chart), theme.accent.brighten(1.25f), 1, false);
+
+    // Card 2: Audio Tap, Bitwig Sync & Pocket Timing (y: 440..634, h=194)
+    cv.fillGlassCard(20.0f, 440.0f, 248.0f, 194.0f, 12.0f,
+                     theme.bg_panel.withAlpha(240), theme.border_subtle, 1.1f, 0.0f, 28);
+    cv.drawTextClipped(34, 453, 196, "BITWIG SYNC & DI TAP", theme.fg_muted, 1, false);
 
     ColorRGBA sync_col = state.shm_tap_active ? theme.ok : (state.pipewire_active ? theme.cyan : theme.warn);
-    cv.fillRoundedRect(36.0f, 502.0f, 216.0f, 28.0f, 7.0f,
-                       sync_col.withAlpha(42), sync_col.withAlpha(175), 1.0f);
-    cv.drawTextClipped(46, 510, 198, state.audio_source_label, sync_col.brighten(1.25f), 1, false);
+    cv.fillCircleAA(246.0f, 459.0f, 4.5f, sync_col.brighten(1.2f));
+    cv.fillRoundedRect(34.0f, 472.0f, 220.0f, 28.0f, 7.0f,
+                       sync_col.withAlpha(42), sync_col.withAlpha(180), 1.0f);
+    cv.drawTextClipped(44, 480, 200, state.audio_source_label, sync_col.brighten(1.25f), 1, false);
 
     char di_buf[64];
     std::snprintf(di_buf, sizeof(di_buf), "DI PEAK: %.1f dBFS", state.input_peak_dbfs);
-    cv.drawTextClipped(36, 542, 216, di_buf, theme.fg_primary, 1, false);
-    float db_norm = static_cast<float>(std::clamp((state.input_peak_dbfs + 48.0) / 48.0, 0.04, 1.0));
-    cv.fillRoundedRect(36.0f, 560.0f, 216.0f, 10.0f, 5.0f, ColorRGBA{9, 13, 24, 240});
-    cv.fillRoundedRect(36.0f, 560.0f, 216.0f * db_norm, 10.0f, 5.0f, theme.ok);
+    cv.drawTextClipped(34, 510, 220, di_buf, theme.fg_primary, 1, false);
+    float db_norm = std::clamp(anim.initialized ? anim.smooth_di_bar_norm
+                                                : static_cast<float>((state.input_peak_dbfs + 48.0) / 48.0),
+                               0.04f, 1.0f);
+    cv.fillRoundedRect(34.0f, 528.0f, 220.0f, 10.0f, 5.0f, ColorRGBA{9, 13, 24, 240});
+    cv.fillRoundedRect(34.0f, 528.0f, 220.0f * db_norm, 10.0f, 5.0f,
+                       (state.input_peak_dbfs > -3.0) ? theme.danger
+                                                      : ((state.input_peak_dbfs > -6.0) ? theme.warn : theme.ok));
 
     char pkt_buf[64];
     std::snprintf(pkt_buf, sizeof(pkt_buf), "POCKET: %.0f%%  (%+.1f ms)",
                   state.in_pocket_pct, state.mean_pocket_ms);
-    cv.drawTextClipped(36, 586, 216, pkt_buf, theme.cyan.brighten(1.2f), 1, false);
+    cv.drawTextClipped(34, 550, 220, pkt_buf, theme.cyan.brighten(1.22f), 1, false);
 
     char pos_buf[64];
     std::snprintf(pos_buf, sizeof(pos_buf), "BEAT %.2f  |  BAR %d",
                   state.current_beat, cur_bar_num);
-    cv.drawTextClipped(36, 612, 216, pos_buf, theme.fg_primary, 1, false);
+    cv.drawTextClipped(34, 574, 220, pos_buf, theme.fg_primary, 1, false);
 
     char fps_buf[64];
     std::snprintf(fps_buf, sizeof(fps_buf), "%.0f FPS  |  <11ms DSP",
                   std::max(1.0, state.fps_estimate));
-    cv.drawTextClipped(36, 638, 216, fps_buf, theme.fg_muted, 1, false);
+    cv.drawTextClipped(34, 598, 220, fps_buf, theme.fg_muted, 1, false);
+
+    // Card 3: RIG & VIEW SETUP (y: 644..842, h=198) — Symmetrical bottom-left card with 3 Select Dropdowns!
+    {
+        cv.fillGlassCard(20.0f, 644.0f, 248.0f, 198.0f, 12.0f,
+                         theme.bg_panel.withAlpha(240), theme.border_subtle, 1.1f, 0.0f, 28);
+        cv.drawTextClipped(34, 656, 220, "RIG & VIEW SETUP", theme.fg_muted, 1, false);
+
+        // Select 1: Tuning Preset
+        cv.drawTextClipped(34, 674, 220, "TUNING", theme.fg_muted.withAlpha(210), 1, false);
+        const auto& tr = SelectHitboxes::kTuning;
+        cv.drawSelectControl(tr.x, tr.y, tr.w, tr.h, tuningShortLabel(chart),
+                             theme.fg_primary, theme.accent, theme,
+                             state.open_select == HighwayHudState::SelectId::Tuning,
+                             isHoveredInMain(tr), selectOpenT(HighwayHudState::SelectId::Tuning));
+
+        // Select 2: String Orientation
+        cv.drawTextClipped(34, 726, 220, "STRING ORDER", theme.fg_muted.withAlpha(210), 1, false);
+        const auto& sr = SelectHitboxes::kStringView;
+        cv.drawSelectControl(sr.x, sr.y, sr.w, sr.h,
+                             state.invert_strings ? "Tablature (E Bot)" : "Rocksmith (E Top)",
+                             theme.fg_primary, theme.cyan, theme,
+                             state.open_select == HighwayHudState::SelectId::StringView,
+                             isHoveredInMain(sr), selectOpenT(HighwayHudState::SelectId::StringView));
+
+        // Select 3: Comp Drop Mode
+        cv.drawTextClipped(34, 778, 220, "COMP DROP MODE", theme.fg_muted.withAlpha(210), 1, false);
+        const auto& dr = SelectHitboxes::kDropMode;
+        cv.drawSelectControl(dr.x, dr.y, dr.w, dr.h,
+                             state.recomp_replace_mode ? "Replace Loop Clip" : "Layer New Clip",
+                             theme.fg_primary, theme.warm, theme,
+                             state.open_select == HighwayHudState::SelectId::DropMode,
+                             isHoveredInMain(dr), selectOpenT(HighwayHudState::SelectId::DropMode));
+    }
 
     // ========================================================================
-    // ZONE D: Top-Right DI Rig Coach Pill + Active Grip + Comper + Practice
+    // ZONE D: Right Column — DI Health + Grip + Comper + Practice (y: 156..842)
     // ========================================================================
-    // Right Card 0: UMC404HD DI Rig Coach Pill & Traffic-Light Headroom Meter (y: 156..292)
+    // Right Card 0: DI Health & Amp Rig Coach (y: 156..312, h=156)
     {
         const bool is_bass_inst = (n_strings == 4);
         const double pk_hold = (state.di_peak_hold_dbfs > -119.0) ? state.di_peak_hold_dbfs : state.input_peak_dbfs;
@@ -1370,18 +2057,20 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                               : ((state.di_dull_flag || state.di_hum_flag || is_hot) ? theme.warn
                               : (is_sweet ? theme.ok.withAlpha(190) : theme.border_subtle));
         const auto& dp = CoachHitboxes::kDiRigPill;
-        cv.fillRoundedRect(dp.x, dp.y, dp.w, dp.h, 12.0f,
-                           theme.bg_panel.withAlpha(240), di_border, (is_clipped || state.di_dull_flag) ? 1.8f : 1.2f);
+        cv.fillGlassCard(dp.x, dp.y, dp.w, dp.h, 12.0f,
+                         theme.bg_panel.withAlpha(242), di_border,
+                         (is_clipped || state.di_dull_flag) ? 1.8f : 1.15f, 0.0f, 30);
 
         cv.drawTextClipped(1184, 166, 172,
                            is_bass_inst ? "UMC Ch 2 BASS DI" : "UMC Ch 3 GUITAR DI",
-                           is_bass_inst ? theme.cyan.brighten(1.2f) : theme.warm.brighten(1.2f), 1, true);
+                           is_bass_inst ? theme.cyan.brighten(1.22f) : theme.warm.brighten(1.22f), 1, true);
 
         // Clickable [RST] Peak-Hold Reset Button
         const auto& rst = CoachHitboxes::kDiResetBtn;
-        cv.fillRoundedRect(rst.x, rst.y, rst.w, rst.h, 5.0f,
-                           is_clipped ? theme.danger.withAlpha(85) : theme.bg_panel_elev,
-                           is_clipped ? theme.danger : theme.border_subtle, 1.0f);
+        const bool rst_hov = isHoveredInMain(rst);
+        cv.fillGlassCard(rst.x, rst.y, rst.w, rst.h, 5.0f,
+                         is_clipped ? theme.danger.withAlpha(92) : theme.bg_panel_elev,
+                         is_clipped ? theme.danger : theme.border_subtle, 1.0f, rst_hov ? 0.9f : 0.0f, 24);
         cv.drawTextCentered(static_cast<int>(rst.x + 0.5f * rst.w), static_cast<int>(rst.y + 4.0f),
                             static_cast<int>(rst.w - 4.0f), "RST",
                             is_clipped ? ColorRGBA{255, 255, 255, 255} : theme.fg_muted, 1, false);
@@ -1393,26 +2082,23 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
             double norm = std::clamp((db + 48.0) / 48.0, 0.0, 1.0);
             return mb.x + 2.0f + static_cast<float>(norm) * (mb.w - 4.0f);
         };
-        // Subtle sweet-spot / amber / red reference rails along bottom 4px of meter
         const float x_m18 = dbToX(-18.0);
         const float x_m6 = dbToX(-6.0);
         const float x_m3 = dbToX(-3.0);
         const float x_0 = mb.x + mb.w - 2.0f;
-        cv.fillRoundedRect(x_m18, mb.y + mb.h - 5.0f, x_m6 - x_m18, 3.0f, 1.0f, theme.ok.withAlpha(110));
-        cv.fillRoundedRect(x_m6, mb.y + mb.h - 5.0f, x_m3 - x_m6, 3.0f, 1.0f, theme.warn.withAlpha(135));
-        cv.fillRoundedRect(x_m3, mb.y + mb.h - 5.0f, x_0 - x_m3, 3.0f, 1.0f, theme.danger.withAlpha(170));
+        cv.fillRoundedRect(x_m18, mb.y + mb.h - 5.0f, x_m6 - x_m18, 3.0f, 1.0f, theme.ok.withAlpha(115));
+        cv.fillRoundedRect(x_m6, mb.y + mb.h - 5.0f, x_m3 - x_m6, 3.0f, 1.0f, theme.warn.withAlpha(140));
+        cv.fillRoundedRect(x_m3, mb.y + mb.h - 5.0f, x_0 - x_m3, 3.0f, 1.0f, theme.danger.withAlpha(175));
 
-        // Live meter fill (traffic-light color)
         ColorRGBA pk_col = (is_clipped || is_hot) ? theme.danger
                            : (is_amber ? theme.warn : (is_sweet ? theme.ok : theme.accent));
-        float fill_x = dbToX(state.input_peak_dbfs);
+        float fill_x = mb.x + 2.0f + db_norm * (mb.w - 4.0f);
         if (fill_x > mb.x + 4.0f) {
-            cv.fillRoundedRect(mb.x + 2.0f, mb.y + 3.0f, fill_x - (mb.x + 2.0f), mb.h - 9.0f, 4.0f, pk_col.withAlpha(185));
+            cv.fillRoundedRect(mb.x + 2.0f, mb.y + 3.0f, fill_x - (mb.x + 2.0f), mb.h - 9.0f, 4.0f, pk_col.withAlpha(190));
         }
-        // Crisp Peak-Hold Needle
         float hold_x = dbToX(pk_hold);
         cv.drawLineAA(hold_x, mb.y + 2.0f, hold_x, mb.y + mb.h - 2.0f, 2.4f,
-                      is_clipped ? theme.danger.brighten(1.3f) : ColorRGBA{248, 250, 252, 240});
+                      is_clipped ? theme.danger.brighten(1.3f) : ColorRGBA{248, 250, 252, 245});
 
         char pk_txt[48];
         if (is_clipped) {
@@ -1428,42 +2114,55 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
 
         // Live Indicator Chips: [INST HI-Z OK / CHECK INST] & [HUM OK / 60Hz HUM]
         ColorRGBA inst_c = state.di_dull_flag ? theme.warn : theme.ok;
-        cv.fillRoundedRect(1184.0f, 222.0f, 134.0f, 24.0f, 6.0f,
-                           inst_c.withAlpha(state.di_dull_flag ? 70 : 34), inst_c.withAlpha(200), 1.1f);
-        cv.drawTextCentered(1251, 228, 128,
+        cv.fillRoundedRect(1184.0f, 222.0f, 134.0f, 22.0f, 6.0f,
+                           inst_c.withAlpha(state.di_dull_flag ? 72 : 34), inst_c.withAlpha(200), 1.1f);
+        cv.drawTextCentered(1251, 227, 128,
                             state.di_dull_flag ? "CHECK INST" : "INST HI-Z OK",
                             inst_c.brighten(1.25f), 1, state.di_dull_flag);
 
-        cv.fillRoundedRect(1324.0f, 222.0f, 84.0f, 24.0f, 6.0f,
-                           state.di_hum_flag ? theme.danger.withAlpha(70) : theme.bg_panel_elev,
+        cv.fillRoundedRect(1324.0f, 222.0f, 84.0f, 22.0f, 6.0f,
+                           state.di_hum_flag ? theme.danger.withAlpha(72) : theme.bg_panel_elev,
                            state.di_hum_flag ? theme.danger : theme.border_subtle, 1.1f);
-        cv.drawTextCentered(1366, 228, 78,
+        cv.drawTextCentered(1366, 227, 78,
                             state.di_hum_flag ? "60Hz HUM" : "HUM OK",
                             state.di_hum_flag ? theme.danger.brighten(1.3f) : theme.fg_muted, 1, state.di_hum_flag);
 
-        // Latest Take Summary Badge: TECH xx | DI xx | FIT: <amp_rig>
-        cv.fillRoundedRect(1184.0f, 254.0f, 224.0f, 28.0f, 6.0f,
-                           theme.bg_panel_elev, theme.accent.withAlpha(140), 1.0f);
-        char sum_buf[96];
+        // Clean unclipped TECH & DI score readout row (y: 251)
+        char tech_buf[32], di_sc_buf[32];
         if (state.has_take_summary) {
-            std::string rig = friendlyAmpRigName(state.latest_amp_rig);
-            std::snprintf(sum_buf, sizeof(sum_buf), "T:%.0f D:%.0f | %s",
-                          static_cast<double>(state.latest_tech_score),
-                          static_cast<double>(state.latest_di_score),
-                          rig.c_str());
+            std::snprintf(tech_buf, sizeof(tech_buf), "TECH %.0f", static_cast<double>(state.latest_tech_score));
+            std::snprintf(di_sc_buf, sizeof(di_sc_buf), "DI %.0f", static_cast<double>(state.latest_di_score));
         } else {
-            std::snprintf(sum_buf, sizeof(sum_buf), "TECH -- | DI -- | READY");
+            std::snprintf(tech_buf, sizeof(tech_buf), "TECH --");
+            std::snprintf(di_sc_buf, sizeof(di_sc_buf), "DI --");
         }
-        cv.drawTextClipped(1192, 262, 208, sum_buf,
-                           state.has_take_summary ? theme.fg_primary : theme.fg_muted, 1, state.has_take_summary);
+        cv.drawTextClipped(1186, 252, 92, tech_buf, theme.cyan.brighten(1.25f), 1, true);
+        cv.drawTextClipped(1284, 252, 74, di_sc_buf, theme.ok.brighten(1.25f), 1, true);
+        cv.drawTextClipped(1362, 252, 48,
+                           state.selected_amp_rig_override.empty() ? "AUTO" : "LOCK",
+                           theme.fg_muted, 1, false);
+
+        // Styled Amp Rig Select Dropdown (shows full unclipped rig name like "Cheerleader Punk"!)
+        const auto& rr = SelectHitboxes::kAmpRig;
+        std::string rig_disp = friendlyAmpRigName(activeAmpRigSlug(state, is_bass_inst));
+        cv.drawSelectControl(rr.x, rr.y, rr.w, rr.h, rig_disp,
+                             theme.fg_primary, is_bass_inst ? theme.cyan : theme.warm, theme,
+                             state.open_select == HighwayHudState::SelectId::AmpRig,
+                             isHoveredInMain(rr), selectOpenT(HighwayHudState::SelectId::AmpRig),
+                             is_bass_inst ? theme.cyan : theme.warm);
     }
 
-    // Right Card 1: Active / Next Chord Grip (y: 302..578, height 276)
-    cv.fillRoundedRect(1172.0f, 302.0f, 248.0f, 276.0f, 12.0f,
-                       theme.bg_panel.withAlpha(235), theme.border_subtle, 1.1f);
-    cv.drawTextClipped(1188, 314, 216, "ACTIVE / NEXT GRIP", theme.fg_muted, 1, false);
+    // Right Card 1: Active / Next Chord Grip (y: 320..568, height 248)
+    cv.fillGlassCard(1172.0f, 320.0f, 248.0f, 248.0f, 12.0f,
+                     theme.bg_panel.withAlpha(240), theme.border_subtle, 1.1f, 0.0f, 28);
+    cv.drawTextClipped(1186, 331, 134, "ACTIVE GRIP", theme.fg_muted, 1, false);
+    {
+        char hb_lbl[32];
+        std::snprintf(hb_lbl, sizeof(hb_lbl), "FRETS %d-%d",
+                      cur_hb.fret, cur_hb.fret + cur_hb.span - 1);
+        cv.drawTextClipped(1318, 331, 90, hb_lbl, theme.cyan.brighten(1.22f), 1, false);
+    }
 
-    // Find active or upcoming chord/event
     const RiffEvent* focus_ev = nullptr;
     for (const auto& ev : chart.events) {
         if (ev.is_chord && ev.beat + ev.dur >= state.current_beat - 0.1) {
@@ -1483,22 +2182,17 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     std::string grip_title = (focus_ev && !focus_ev->chord_name.empty())
                                  ? focus_ev->chord_name
                                  : (n_strings == 4 ? "POCKET GROOVE" : "LEAD RIFF");
-    cv.fillRoundedRect(1188.0f, 334.0f, 216.0f, 34.0f, 8.0f,
-                       theme.accent.withAlpha(46), theme.accent.withAlpha(185), 1.1f);
-    cv.drawTextCentered(1296, 345, 200, grip_title, theme.fg_primary, 1, true);
+    cv.fillGlassCard(1186.0f, 350.0f, 220.0f, 30.0f, 8.0f,
+                     theme.accent.withAlpha(48), theme.accent.withAlpha(190), 1.1f, 0.0f, 34);
+    cv.drawTextCentered(1296, 359, 206, grip_title, theme.fg_primary, 1, true);
 
-    char hb_lbl[64];
-    std::snprintf(hb_lbl, sizeof(hb_lbl), "HAND: FRETS %d-%d",
-                  cur_hb.fret, cur_hb.fret + cur_hb.span - 1);
-    cv.drawTextClipped(1188, 378, 216, hb_lbl, theme.cyan.brighten(1.2f), 1, false);
-
-    // Mini Fretboard Grip Box (x: 1196..1396, y: 404..552)
+    // Mini Fretboard Grip Box (x: 1196..1396, y: 390..556)
     float gx0 = 1204.0f;
-    float gy0 = 408.0f;
+    float gy0 = 400.0f;
     float gw = 188.0f;
-    float gh = 136.0f;
-    cv.fillRoundedRect(gx0 - 8.0f, gy0 - 8.0f, gw + 16.0f, gh + 28.0f, 8.0f,
-                       ColorRGBA{9, 13, 24, 240}, theme.border_subtle, 1.0f);
+    float gh = 126.0f;
+    cv.fillRoundedRect(gx0 - 10.0f, gy0 - 10.0f, gw + 20.0f, gh + 36.0f, 9.0f,
+                       ColorRGBA{9, 13, 24, 242}, theme.border_subtle, 1.0f);
 
     int grip_base_fret = std::max(1, cur_hb.fret);
     if (focus_ev) {
@@ -1516,7 +2210,7 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
         if (f < 4) {
             char fn[16];
             std::snprintf(fn, sizeof(fn), "%d", grip_base_fret + f);
-            cv.drawTextCentered(static_cast<int>(fx + gw / 8.0f), static_cast<int>(gy0 + gh + 4.0f),
+            cv.drawTextCentered(static_cast<int>(fx + gw / 8.0f), static_cast<int>(gy0 + gh + 7.0f),
                                 32, fn, theme.fg_muted, 1, false);
         }
     }
@@ -1531,11 +2225,11 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
             int fr = focus_ev->frets[static_cast<size_t>(s)];
             int fg = (s < static_cast<int>(focus_ev->fingers.size())) ? focus_ev->fingers[static_cast<size_t>(s)] : 0;
             if (fr == 0) {
-                cv.fillRoundedRect(gx0 - 7.0f, sy - 7.0f, 14.0f, 14.0f, 7.0f, scol, theme.fg_primary, 1.0f);
+                cv.fillCircleAA(gx0, sy, 7.0f, scol, theme.fg_primary, 1.1f);
             } else if (fr > 0) {
                 int rel = std::clamp(fr - grip_base_fret, 0, 3);
                 float dx = gx0 + (static_cast<float>(rel) + 0.5f) * (gw / 4.0f);
-                cv.fillRoundedRect(dx - 9.0f, sy - 9.0f, 18.0f, 18.0f, 9.0f, scol, ColorRGBA{255, 255, 255, 230}, 1.2f);
+                cv.fillCircleAA(dx, sy, 9.0f, scol, ColorRGBA{255, 255, 255, 235}, 1.3f);
                 if (fg > 0) {
                     char fstr[16];
                     std::snprintf(fstr, sizeof(fstr), "%d", fg);
@@ -1546,7 +2240,7 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
         }
     }
 
-    // Right Card 2: Loop Comper & 1-Click Punch-In Redo Card (y: 586..686, height 100)
+    // Right Card 2: Loop Comper & 1-Click Punch-In Redo Card (y: 576..674, height 98)
     {
         const RiffBarAudit* worst_bar = nullptr;
         for (const auto& ba : state.bar_audits) {
@@ -1559,112 +2253,101 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
             }
         }
 
-        cv.fillRoundedRect(1172.0f, 586.0f, 248.0f, 100.0f, 12.0f,
-                           theme.bg_panel.withAlpha(238),
-                           state.show_comper_overlay ? theme.accent : theme.border_subtle,
-                           state.show_comper_overlay ? 1.6f : 1.1f);
+        cv.fillGlassCard(1172.0f, 576.0f, 248.0f, 98.0f, 12.0f,
+                         theme.bg_panel.withAlpha(240),
+                         state.show_comper_overlay ? theme.accent : theme.border_subtle,
+                         state.show_comper_overlay ? 1.6f : 1.1f, 0.0f, 28);
 
         const auto& cb = CoachHitboxes::kComperToggleBtn;
-        cv.fillRoundedRect(cb.x, cb.y, cb.w, cb.h, 6.0f,
-                           state.show_comper_overlay ? theme.accent.withAlpha(82) : theme.bg_panel_elev,
-                           theme.accent.withAlpha(190), 1.2f);
+        const bool cb_hov = isHoveredInMain(cb);
+        cv.fillGlassCard(cb.x, cb.y, cb.w, cb.h, 8.0f,
+                         state.show_comper_overlay ? theme.accent.withAlpha(92) : theme.bg_panel_elev,
+                         theme.accent.withAlpha(cb_hov ? 240 : 190), 1.2f, cb_hov ? 0.85f : 0.0f, 34);
         char comp_btn[64];
-        std::snprintf(comp_btn, sizeof(comp_btn), "[G] COMPER (%zu PASS)", state.comp_passes.size());
-        cv.drawTextCentered(static_cast<int>(cb.x + 0.5f * cb.w), static_cast<int>(cb.y + 8.0f),
+        if (state.comp_passes.empty()) {
+            std::snprintf(comp_btn, sizeof(comp_btn), "LOOP COMPER  [G]");
+        } else {
+            std::snprintf(comp_btn, sizeof(comp_btn), "LOOP COMPER (%zu PASS)", state.comp_passes.size());
+        }
+        cv.drawTextCentered(static_cast<int>(cb.x + 0.5f * cb.w), static_cast<int>(cb.y + 10.0f),
                             static_cast<int>(cb.w - 8.0f), comp_btn,
-                            state.show_comper_overlay ? ColorRGBA{255, 255, 255, 255} : theme.accent.brighten(1.25f), 1, true);
+                            state.show_comper_overlay ? ColorRGBA{255, 255, 255, 255} : theme.accent.brighten(1.28f), 1, true);
 
         const auto& pb = CoachHitboxes::kQuickPunchInBtn;
+        const bool pb_hov = isHoveredInMain(pb);
         if (worst_bar) {
             ColorRGBA pcol = auditVerdictColor(worst_bar->verdict);
-            cv.fillRoundedRect(pb.x, pb.y, pb.w, pb.h, 6.0f,
-                               pcol.withAlpha(65), pcol.brighten(1.2f), 1.3f);
+            cv.fillGlassCard(pb.x, pb.y, pb.w, pb.h, 8.0f,
+                             pcol.withAlpha(pb_hov ? 96 : 68), pcol.brighten(1.2f), 1.3f, pb_hov ? 0.7f : 0.0f, 38);
             char ptxt[64];
             int b_disp = chart.beatToBarNumber(worst_bar->start_beat);
             std::snprintf(ptxt, sizeof(ptxt), "PUNCH-IN REDO B%d", b_disp);
-            cv.drawTextCentered(static_cast<int>(pb.x + 0.5f * pb.w), static_cast<int>(pb.y + 8.0f),
+            cv.drawTextCentered(static_cast<int>(pb.x + 0.5f * pb.w), static_cast<int>(pb.y + 10.0f),
                                 static_cast<int>(pb.w - 8.0f), ptxt,
-                                pcol.brighten(1.35f), 1, true);
+                                ColorRGBA{255, 245, 245, 255}, 1, true);
         } else {
-            cv.fillRoundedRect(pb.x, pb.y, pb.w, pb.h, 6.0f,
-                               theme.ok.withAlpha(28), theme.ok.withAlpha(120), 1.0f);
-            cv.drawTextCentered(static_cast<int>(pb.x + 0.5f * pb.w), static_cast<int>(pb.y + 8.0f),
+            cv.fillGlassCard(pb.x, pb.y, pb.w, pb.h, 8.0f,
+                             theme.ok.withAlpha(32), theme.ok.withAlpha(140), 1.0f, pb_hov ? 0.6f : 0.0f, 24);
+            cv.drawTextCentered(static_cast<int>(pb.x + 0.5f * pb.w), static_cast<int>(pb.y + 10.0f),
                                 static_cast<int>(pb.w - 8.0f), "ALL BARS CLEAN",
-                                theme.ok.brighten(1.2f), 1, false);
+                                theme.ok.brighten(1.25f), 1, false);
         }
-        cv.drawTextCentered(1296, 666, 224, "[SPC] [P] [C] [G] [?]", theme.fg_muted, 1, false);
     }
 
-    // Right Card 3: Clickable Practice Mode & Bidirectional BPM Control (x: 1172..1420, y: 696..842)
-    cv.fillRoundedRect(1172.0f, 696.0f, 248.0f, 146.0f, 12.0f,
-                       theme.bg_panel.withAlpha(238),
-                       in_practice ? theme.warn : theme.border_subtle,
-                       in_practice ? 1.6f : 1.1f);
-    cv.drawTextClipped(1184, 711, 134, "PRACTICE MODE",
-                       in_practice ? theme.warn.brighten(1.25f) : theme.fg_muted, 1, true);
-
-    // Clickable [P] ON / OFF Toggle Pill
+    // Right Card 3: Riff Repeater, Speed Select & Dynamic Difficulty Select (y: 682..842, height 160)
     {
-        const auto& r = PracticeHitboxes::kToggleBtn;
-        ColorRGBA bg = in_practice ? theme.warn.withAlpha(78) : theme.bg_panel_elev;
-        ColorRGBA bd = in_practice ? theme.warn.brighten(1.2f) : theme.border_subtle;
-        cv.fillRoundedRect(r.x, r.y, r.w, r.h, 6.0f, bg, bd, 1.3f);
-        cv.drawTextCentered(static_cast<int>(r.x + 0.5f * r.w), static_cast<int>(r.y + 7.0f),
-                            static_cast<int>(r.w - 6.0f), in_practice ? "[P] ON" : "[P] OFF",
-                            in_practice ? theme.warn.brighten(1.35f) : theme.fg_primary, 1, true);
-    }
+        cv.fillGlassCard(1172.0f, 682.0f, 248.0f, 160.0f, 12.0f,
+                         theme.bg_panel.withAlpha(242),
+                         in_practice ? theme.warn : theme.border_subtle,
+                         in_practice ? 1.6f : 1.1f, 0.0f, 30);
 
-    // Live BPM / Speed Ratio Readout (auto-updates when Bitwig BPM is slowed down!)
-    {
-        char prac_bpm[64];
+        char prac_hdr[48];
+        std::snprintf(prac_hdr, sizeof(prac_hdr), in_practice ? "PRACTICE %.0f BPM" : "PRACTICE MODE", eff_bpm);
+        cv.drawTextClipped(1184, 696, 164, prac_hdr,
+                           in_practice ? theme.warn.brighten(1.28f) : theme.fg_muted, 1, true);
+
+        // Apple-style animated sliding Practice toggle switch
+        const auto& pt = PracticeHitboxes::kToggleBtn;
+        cv.drawToggleSwitch(pt.x, pt.y, pt.w, pt.h, anim.practice_switch_t,
+                            theme.warn, ColorRGBA{30, 41, 62, 245}, theme.border_subtle);
+
+        // Styled SPEED Select Dropdown (replaces 50/75/85/100/-5/+5 button soup!)
+        const auto& sp = SelectHitboxes::kPracticeSpeed;
+        char spd_lbl[48];
         if (in_practice) {
-            std::snprintf(prac_bpm, sizeof(prac_bpm), "%d%%  (%.0f / %.0f BPM)",
-                          eff_spd_pct, eff_bpm, ref_base_bpm);
+            std::snprintf(spd_lbl, sizeof(spd_lbl), "Speed: %d%% (%.0f BPM)", eff_spd_pct, eff_bpm);
         } else {
-            std::snprintf(prac_bpm, sizeof(prac_bpm), "100%%  |  %.1f BPM", eff_bpm);
+            std::snprintf(spd_lbl, sizeof(spd_lbl), "Speed: %d%% Full", eff_spd_pct);
         }
-        cv.drawTextClipped(1184, 741, 224, prac_bpm,
-                           in_practice ? theme.cyan.brighten(1.25f) : theme.fg_primary, 1, false);
-    }
+        cv.drawSelectControl(sp.x, sp.y, sp.w, sp.h, spd_lbl,
+                             in_practice ? theme.warn.brighten(1.32f) : theme.fg_primary,
+                             in_practice ? theme.warn : theme.accent, theme,
+                             state.open_select == HighwayHudState::SelectId::PracticeSpeed,
+                             isHoveredInMain(sp), selectOpenT(HighwayHudState::SelectId::PracticeSpeed));
 
-    // Clickable Speed Preset Row: [50%] [75%] [85%] [100%]
-    const std::array<std::tuple<UiRect, int, const char*>, 4> kPresetBtns = {{
-        {PracticeHitboxes::kSpd50, 50, "50%"},
-        {PracticeHitboxes::kSpd75, 75, "75%"},
-        {PracticeHitboxes::kSpd85, 85, "85%"},
-        {PracticeHitboxes::kSpd100, 100, "100%"},
-    }};
-    for (const auto& [rect, pct, lbl] : kPresetBtns) {
-        bool sel = (std::abs(eff_spd_pct - pct) <= 2);
-        ColorRGBA pcol = (pct < 100) ? theme.warn : theme.accent;
-        cv.fillRoundedRect(rect.x, rect.y, rect.w, rect.h, 6.0f,
-                           sel ? pcol.withAlpha(82) : theme.bg_panel_elev,
-                           sel ? pcol.brighten(1.25f) : theme.border_subtle,
-                           sel ? 1.5f : 1.0f);
-        cv.drawTextCentered(static_cast<int>(rect.x + 0.5f * rect.w), static_cast<int>(rect.y + 8.0f),
-                            static_cast<int>(rect.w - 4.0f), lbl,
-                            sel ? ColorRGBA{255, 255, 255, 255} : theme.fg_primary, 1, sel);
-    }
+        // Styled DIFFICULTY Select Dropdown (replaces keyboard-only 1..5!)
+        const auto& df = SelectHitboxes::kDifficulty;
+        static const char* kDiffNames[5] = {"Roots", "Essential", "Solid", "Pro", "Master"};
+        int d_idx = std::clamp(chart.difficulty, 1, 5) - 1;
+        char diff_lbl[48];
+        std::snprintf(diff_lbl, sizeof(diff_lbl), "Diff: %d/5 %s", chart.difficulty, kDiffNames[d_idx]);
+        cv.drawSelectControl(df.x, df.y, df.w, df.h, diff_lbl,
+                             theme.fg_primary, theme.accent, theme,
+                             state.open_select == HighwayHudState::SelectId::Difficulty,
+                             isHoveredInMain(df), selectOpenT(HighwayHudState::SelectId::Difficulty));
 
-    // Bottom Row: [-5%] [+5%] [WAIT: OFF/ON]
-    {
-        const auto& rd = PracticeHitboxes::kStepDown;
-        cv.fillRoundedRect(rd.x, rd.y, rd.w, rd.h, 6.0f, theme.bg_panel_elev, theme.border_subtle, 1.0f);
-        cv.drawTextCentered(static_cast<int>(rd.x + 0.5f * rd.w), static_cast<int>(rd.y + 8.0f),
-                            static_cast<int>(rd.w - 4.0f), "-5%", theme.fg_primary, 1, false);
-
-        const auto& ru = PracticeHitboxes::kStepUp;
-        cv.fillRoundedRect(ru.x, ru.y, ru.w, ru.h, 6.0f, theme.bg_panel_elev, theme.border_subtle, 1.0f);
-        cv.drawTextCentered(static_cast<int>(ru.x + 0.5f * ru.w), static_cast<int>(ru.y + 8.0f),
-                            static_cast<int>(ru.w - 4.0f), "+5%", theme.fg_primary, 1, false);
-
+        // Wait-For-Note Apple Toggle Row
         const auto& rw = PracticeHitboxes::kWaitBtn;
-        ColorRGBA wbg = state.wait_for_note ? theme.cyan.withAlpha(72) : theme.bg_panel_elev;
-        ColorRGBA wbd = state.wait_for_note ? theme.cyan.brighten(1.2f) : theme.border_subtle;
-        cv.fillRoundedRect(rw.x, rw.y, rw.w, rw.h, 6.0f, wbg, wbd, state.wait_for_note ? 1.4f : 1.0f);
-        cv.drawTextCentered(static_cast<int>(rw.x + 0.5f * rw.w), static_cast<int>(rw.y + 8.0f),
-                            static_cast<int>(rw.w - 4.0f), state.wait_for_note ? "WAIT: ON" : "WAIT: OFF",
-                            state.wait_for_note ? theme.cyan.brighten(1.35f) : theme.fg_muted, 1, state.wait_for_note);
+        const bool rw_hov = isHoveredInMain(rw);
+        cv.fillGlassCard(rw.x, rw.y, rw.w, rw.h, 8.0f,
+                         state.wait_for_note ? theme.cyan.withAlpha(36) : theme.bg_panel_elev,
+                         state.wait_for_note ? theme.cyan.withAlpha(185) : theme.border_subtle,
+                         1.0f, rw_hov ? 0.8f : 0.0f, 22);
+        cv.drawTextClipped(static_cast<int>(rw.x + 10.0f), static_cast<int>(rw.y + 8.0f), 146,
+                           "Wait For Note",
+                           state.wait_for_note ? theme.cyan.brighten(1.3f) : theme.fg_primary, 1, state.wait_for_note);
+        cv.drawToggleSwitch(rw.x + rw.w - 48.0f, rw.y + 4.0f, 40.0f, 20.0f, anim.wait_switch_t,
+                            theme.cyan, ColorRGBA{30, 41, 62, 245}, theme.border_subtle);
     }
 
     // ========================================================================
@@ -2381,11 +3064,20 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     cv.drawLineAA(gate_x1, gate_top_y, gate_x1, gate_bot_y + 28.0f, 3.0f, theme.accent.withAlpha(220));
     cv.drawLineAA(gate_x0, gate_bot_y, gate_x1, gate_bot_y, 3.2f, theme.fg_primary.withAlpha(225));
 
-    static const char* kGuitarPegs[6] = {"E", "A", "D", "G", "B", "e"};
-    static const char* kGuitarDropDPegs[6] = {"D", "A", "D", "G", "B", "e"};
-    static const char* kBassPegs[4] = {"E", "A", "D", "G"};
-    static const char* kBassDropDPegs[4] = {"D", "A", "D", "G"};
-    bool is_drop_d = (!chart.tuning.empty() && chart.tuning[0] == 38);
+    static const char* kPitchClassNames[12] = {"C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"};
+    auto stringPegLabel = [&](int s) -> std::string {
+        int midi = 40;
+        if (s < static_cast<int>(chart.tuning.size())) {
+            midi = chart.tuning[static_cast<size_t>(s)];
+        } else {
+            static const int kFallback[6] = {40, 45, 50, 55, 59, 64};
+            midi = kFallback[std::clamp(s, 0, 5)];
+        }
+        int pc = ((midi % 12) + 12) % 12;
+        std::string lbl = kPitchClassNames[pc];
+        if (n_strings == 6 && s == 5 && lbl == "E") lbl = "e";
+        return lbl;
+    };
 
     // Check if ANY string is upcoming (fallback: keep all strings moderately visible if resting)
     bool any_active_str = false;
@@ -2411,10 +3103,8 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
             cv.drawLineAA(gate_x0, sy, gate_x1, sy, std::max(1.3f, base_gauge * 0.72f), scol.withAlpha(dim_a));
         }
 
-        // Left Nut String Peg Pill (clear of left telemetry card at x=268)
-        const char* peg = (n_strings == 4)
-                              ? (is_drop_d ? kBassDropDPegs[s] : kBassPegs[s])
-                              : (is_drop_d ? kGuitarDropDPegs[s] : kGuitarPegs[s]);
+        // Left Nut String Peg Pill (clear of left telemetry card at x=268, reflects active tuning!)
+        std::string peg = stringPegLabel(s);
         if (is_act) {
             cv.fillRadialGlow(gate_x0 - 20.0f, sy, 22.0f, 14.0f, scol, 0.45f);
             cv.fillRoundedRect(gate_x0 - 34.0f, sy - 9.5f, 28.0f, 19.0f, 5.0f,
@@ -2612,24 +3302,52 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     }
 
     // ========================================================================
-    // ZONE E3: Multi-Pass Loop Comper & Technique Overlay (show_comper_overlay)
+    // ZONE E3: Multi-Pass Loop Comper & Technique Auditor Overlay
     // ========================================================================
     if (state.show_comper_overlay) {
-        cv.fillRoundedRect(280.0f, 152.0f, 880.0f, 682.0f, 14.0f,
-                           ColorRGBA{10, 15, 28, 248}, theme.accent, 2.0f);
-        cv.drawTextClipped(302, 172, 680, "MULTI-PASS LOOP COMPER  &  TECHNIQUE AUDITOR",
+        const float mt = std::clamp(anim.comper_modal_t > 0.01f ? anim.comper_modal_t : 1.0f, 0.0f, 1.0f);
+        cv.fillScrim(5, 8, 16, static_cast<uint8_t>(188.0f * mt));
+        cv.fillSoftShadow(280.0f, 152.0f, 880.0f, 682.0f, 16.0f, mt);
+        cv.fillGlassCard(280.0f, 152.0f, 880.0f, 682.0f, 16.0f,
+                         ColorRGBA{12, 18, 32, 252}, theme.accent.withAlpha(220), 1.6f, 0.0f, 44);
+        cv.drawTextClipped(304, 174, 330, "LOOP COMPER & AUDITOR",
                            theme.accent.brighten(1.3f), 1, true);
 
+        // Styled Comper Filter Select Dropdown
+        {
+            static const char* kFilterNames[4] = {"All Passes", "Starred Only", "Clean (KEEP)", "Needs Redo"};
+            int fi = std::clamp(state.comper_filter_mode, 0, 3);
+            const auto& fr = SelectHitboxes::kComperFilter;
+            cv.drawSelectControl(fr.x, fr.y, fr.w, fr.h,
+                                 std::string("View: ") + kFilterNames[fi],
+                                 theme.fg_primary, theme.accent, theme,
+                                 state.open_select == HighwayHudState::SelectId::ComperFilter,
+                                 isHovered(fr), selectOpenT(HighwayHudState::SelectId::ComperFilter));
+        }
+
+        // Styled Comper Sort Select Dropdown
+        {
+            static const char* kSortNames[3] = {"Pass Order", "Top Tech", "Top DI"};
+            int si = std::clamp(state.comper_sort_mode, 0, 2);
+            const auto& sr = SelectHitboxes::kComperSort;
+            cv.drawSelectControl(sr.x, sr.y, sr.w, sr.h,
+                                 std::string("Sort: ") + kSortNames[si],
+                                 theme.fg_primary, theme.cyan, theme,
+                                 state.open_select == HighwayHudState::SelectId::ComperSort,
+                                 isHovered(sr), selectOpenT(HighwayHudState::SelectId::ComperSort));
+        }
+
+        // Close Button
         const auto& cl = CoachHitboxes::kComperCloseBtn;
-        cv.fillRoundedRect(cl.x, cl.y, cl.w, cl.h, 7.0f,
-                           theme.bg_panel_elev, theme.border_subtle, 1.1f);
-        cv.drawTextCentered(static_cast<int>(cl.x + 0.5f * cl.w), static_cast<int>(cl.y + 8.0f),
-                            static_cast<int>(cl.w - 6.0f), "[G] CLOSE", theme.fg_primary, 1, false);
+        const bool cl_hov = isHovered(cl);
+        cv.fillGlassCard(cl.x, cl.y, cl.w, cl.h, 8.0f,
+                         theme.bg_panel_elev, theme.border_subtle, 1.1f, cl_hov ? 0.9f : 0.0f, 30);
+        cv.drawTextCentered(static_cast<int>(cl.x + 0.5f * cl.w), static_cast<int>(cl.y + 10.0f),
+                            static_cast<int>(cl.w - 6.0f), "Done  [G]", theme.fg_primary, 1, false);
 
         const int grid_bars = std::clamp(num_loop_bars, 1, 8);
-        // Column headers
-        cv.drawTextClipped(302, 214, 78, "PASS", theme.fg_muted, 1, false);
-        cv.drawTextClipped(384, 214, 78, "STAR/X", theme.fg_muted, 1, false);
+        cv.drawTextClipped(304, 214, 78, "PASS", theme.fg_muted, 1, false);
+        cv.drawTextClipped(384, 214, 78, "RATE", theme.fg_muted, 1, false);
         for (int b = 0; b < grid_bars; ++b) {
             UiRect cr = comperCellRect(0, b, grid_bars);
             char bh[24];
@@ -2638,60 +3356,104 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                                 bh, theme.fg_primary, 1, true);
         }
 
-        const int n_rows = std::min<int>(6, static_cast<int>(state.comp_passes.size()));
+        // Filter & sort passes cleanly for display
+        std::vector<const CompPassSummary*> visible_passes;
+        visible_passes.reserve(state.comp_passes.size());
+        for (const auto& ps : state.comp_passes) {
+            bool keep = true;
+            if (state.comper_filter_mode == 1) {
+                keep = ps.starred;
+            } else if (state.comper_filter_mode == 2) {
+                keep = !ps.trashed && ps.technique_score >= 82.0f;
+            } else if (state.comper_filter_mode == 3) {
+                keep = false;
+                for (const auto& ba : ps.bar_audits) {
+                    if (ba.verdict == "REDO_PUNCH_IN" || ba.verdict == "TIGHTEN") {
+                        keep = true;
+                        break;
+                    }
+                }
+            }
+            if (keep) visible_passes.push_back(&ps);
+        }
+        if (state.comper_sort_mode == 1) {
+            std::stable_sort(visible_passes.begin(), visible_passes.end(),
+                             [](const CompPassSummary* a, const CompPassSummary* b) {
+                                 return a->technique_score > b->technique_score;
+                             });
+        } else if (state.comper_sort_mode == 2) {
+            std::stable_sort(visible_passes.begin(), visible_passes.end(),
+                             [](const CompPassSummary* a, const CompPassSummary* b) {
+                                 return a->di_score > b->di_score;
+                             });
+        }
+
+        const int n_rows = std::min<int>(6, static_cast<int>(visible_passes.size()));
         const RiffBarAudit* inspected_bar = nullptr;
         const CompPassSummary* inspected_pass = nullptr;
 
         if (n_rows == 0) {
-            cv.fillRoundedRect(302.0f, 254.0f, 836.0f, 120.0f, 10.0f,
-                               theme.bg_panel_elev, theme.border_subtle, 1.0f);
-            cv.drawTextCentered(720, 298, 780, "RECORD A LOOP PASS TO AUTO-AUDIT & COMP TAKES",
+            cv.fillGlassCard(302.0f, 254.0f, 836.0f, 124.0f, 12.0f,
+                             theme.bg_panel_elev, theme.border_subtle, 1.0f, 0.0f, 24);
+            cv.drawTextCentered(720, 296, 780,
+                                state.comp_passes.empty()
+                                    ? "RECORD A LOOP PASS TO AUTO-AUDIT & COMP TAKES"
+                                    : "NO PASSES MATCH THE SELECTED FILTER",
                                 theme.fg_primary, 1, true);
-            cv.drawTextCentered(720, 324, 780, "External NOVA audits pushed via bin/nova-audit-riff also appear below",
+            cv.drawTextCentered(720, 324, 780,
+                                state.comp_passes.empty()
+                                    ? "External NOVA audits pushed via CLI also appear here automatically"
+                                    : "Switch View filter above to All Passes to see every recorded take",
                                 theme.fg_muted, 1, false);
         }
 
         for (int r = 0; r < n_rows; ++r) {
-            const auto& ps = state.comp_passes[static_cast<size_t>(r)];
+            const auto& ps = *visible_passes[static_cast<size_t>(r)];
             const float ry = 242.0f + static_cast<float>(r) * 66.0f;
             const bool is_sel_pass = (ps.pass_index == state.selected_comp_pass);
             if (is_sel_pass) inspected_pass = &ps;
 
-            ColorRGBA row_bg = ps.trashed ? ColorRGBA{24, 14, 18, 210}
-                                          : (is_sel_pass ? theme.bg_panel_elev.brighten(1.15f) : theme.bg_panel_elev);
-            cv.fillRoundedRect(296.0f, ry, 848.0f, 60.0f, 9.0f,
-                               row_bg, ps.starred ? theme.warn : theme.border_subtle, ps.starred ? 1.5f : 1.0f);
+            ColorRGBA row_bg = ps.trashed ? ColorRGBA{26, 15, 20, 224}
+                                          : (is_sel_pass ? theme.bg_panel_elev.brighten(1.16f) : theme.bg_panel_elev);
+            cv.fillGlassCard(296.0f, ry, 848.0f, 60.0f, 10.0f,
+                             row_bg, ps.starred ? theme.warn : theme.border_subtle,
+                             ps.starred ? 1.5f : 1.0f, 0.0f, 24);
 
             char plbl[48];
-            std::snprintf(plbl, sizeof(plbl), "P%d", ps.pass_index + 1);
-            cv.drawTextClipped(306, static_cast<int>(ry + 10.0f), 74, plbl,
+            std::snprintf(plbl, sizeof(plbl), "PASS %d", ps.pass_index + 1);
+            cv.drawTextClipped(306, static_cast<int>(ry + 11.0f), 74, plbl,
                                ps.trashed ? theme.fg_muted : theme.fg_primary, 1, true);
             if (ps.audit_ready) {
                 char scbuf[48];
                 std::snprintf(scbuf, sizeof(scbuf), "T%.0f D%.0f",
                               static_cast<double>(ps.technique_score), static_cast<double>(ps.di_score));
-                cv.drawTextClipped(304, static_cast<int>(ry + 34.0f), 78, scbuf, theme.cyan.brighten(1.15f), 1, false);
+                cv.drawTextClipped(306, static_cast<int>(ry + 35.0f), 76, scbuf, theme.cyan.brighten(1.2f), 1, false);
             }
 
-            // Clickable Star (*) button
+            // Clickable Vector Star button
             UiRect sr = comperStarBtnRect(r);
-            cv.fillRoundedRect(sr.x, sr.y, sr.w, sr.h, 6.0f,
-                               ps.starred ? theme.warn.withAlpha(88) : ColorRGBA{14, 20, 34, 230},
-                               ps.starred ? theme.warn.brighten(1.3f) : theme.border_subtle, 1.2f);
-            cv.drawTextCentered(static_cast<int>(sr.x + 0.5f * sr.w), static_cast<int>(sr.y + 10.0f),
-                                28, "*", ps.starred ? theme.warn.brighten(1.4f) : theme.fg_muted, 1, true);
+            const bool sr_hov = isHovered(sr);
+            cv.fillGlassCard(sr.x, sr.y, sr.w, sr.h, 7.0f,
+                             ps.starred ? theme.warn.withAlpha(88) : ColorRGBA{14, 20, 34, 235},
+                             ps.starred ? theme.warn.brighten(1.3f) : theme.border_subtle,
+                             1.1f, sr_hov ? 0.85f : 0.0f, 22);
+            cv.drawStarIcon(sr.x + 0.5f * sr.w, sr.y + 0.5f * sr.h, 8.5f,
+                            ps.starred ? theme.warn.brighten(1.35f) : theme.fg_muted, ps.starred);
 
-            // Clickable Trash (X) button
+            // Clickable Vector Trash button
             UiRect tr = comperTrashBtnRect(r);
-            cv.fillRoundedRect(tr.x, tr.y, tr.w, tr.h, 6.0f,
-                               ps.trashed ? theme.danger.withAlpha(88) : ColorRGBA{14, 20, 34, 230},
-                               ps.trashed ? theme.danger.brighten(1.25f) : theme.border_subtle, 1.2f);
-            cv.drawTextCentered(static_cast<int>(tr.x + 0.5f * tr.w), static_cast<int>(tr.y + 10.0f),
-                                28, "X", ps.trashed ? theme.danger.brighten(1.35f) : theme.fg_muted, 1, true);
+            const bool tr_hov = isHovered(tr);
+            cv.fillGlassCard(tr.x, tr.y, tr.w, tr.h, 7.0f,
+                             ps.trashed ? theme.danger.withAlpha(92) : ColorRGBA{14, 20, 34, 235},
+                             ps.trashed ? theme.danger.brighten(1.25f) : theme.border_subtle,
+                             1.1f, tr_hov ? 0.85f : 0.0f, 22);
+            cv.drawTrashIcon(tr.x + 0.5f * tr.w, tr.y + 0.5f * tr.h, 14.0f,
+                             ps.trashed ? theme.danger.brighten(1.35f) : theme.fg_muted);
 
             // Per-bar audit cells
             for (int b = 0; b < grid_bars; ++b) {
                 UiRect cr = comperCellRect(r, b, grid_bars);
+                const bool cr_hov = isHovered(cr);
                 const RiffBarAudit* ba = nullptr;
                 for (const auto& item : ps.bar_audits) {
                     if (item.bar_index == b) {
@@ -2704,27 +3466,36 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                 if (is_sel_cell && ba) inspected_bar = ba;
 
                 ColorRGBA vcol = ba ? auditVerdictColor(ba->verdict) : theme.fg_muted;
-                ColorRGBA cbg = ps.trashed ? ColorRGBA{22, 16, 20, 180} : vcol.withAlpha(is_sel_cell ? 72 : 34);
-                ColorRGBA cbd = is_sel_cell ? ColorRGBA{255, 255, 255, 240}
+                ColorRGBA cbg = ps.trashed ? ColorRGBA{22, 16, 20, 190} : vcol.withAlpha(is_sel_cell ? 78 : 34);
+                ColorRGBA cbd = is_sel_cell ? ColorRGBA{255, 255, 255, 245}
                                             : (is_winner ? theme.warn.brighten(1.25f) : vcol.withAlpha(185));
-                cv.fillRoundedRect(cr.x, cr.y, cr.w, cr.h, 7.0f, cbg, cbd, (is_sel_cell || is_winner) ? 2.0f : 1.1f);
+                cv.fillGlassCard(cr.x, cr.y, cr.w, cr.h, 8.0f, cbg, cbd,
+                                 (is_sel_cell || is_winner) ? 1.8f : 1.1f, cr_hov ? 0.65f : 0.0f, 24);
 
                 const char* vtxt = ba ? auditShortLabel(ba->verdict) : "--";
-                cv.drawTextCentered(static_cast<int>(cr.x + 0.5f * cr.w), static_cast<int>(cr.y + 8.0f),
-                                    static_cast<int>(cr.w - 6.0f), vtxt,
+                cv.drawTextCentered(static_cast<int>(cr.x + 0.5f * cr.w), static_cast<int>(cr.y + 7.0f),
+                                    static_cast<int>(cr.w - 8.0f), vtxt,
                                     ps.trashed ? theme.fg_muted : vcol.brighten(1.35f), 1, true);
                 if (ba) {
                     char bsc[32];
-                    std::snprintf(bsc, sizeof(bsc), "%.0f%s",
-                                  static_cast<double>(ba->technique_score), is_winner ? " *" : "");
-                    cv.drawTextCentered(static_cast<int>(cr.x + 0.5f * cr.w), static_cast<int>(cr.y + 27.0f),
-                                        static_cast<int>(cr.w - 6.0f), bsc,
-                                        is_winner ? theme.warn.brighten(1.3f) : theme.fg_primary, 1, false);
+                    std::snprintf(bsc, sizeof(bsc), "%.0f", static_cast<double>(ba->technique_score));
+                    cv.drawTextCentered(static_cast<int>(cr.x + 0.5f * cr.w - (is_winner ? 6.0f : 0.0f)),
+                                        static_cast<int>(cr.y + 23.0f),
+                                        static_cast<int>(cr.w - 8.0f), bsc,
+                                        is_winner ? theme.warn.brighten(1.35f) : theme.fg_primary, 1, false);
+                    if (is_winner) {
+                        cv.drawStarIcon(cr.x + cr.w - 13.0f, cr.y + 13.0f, 5.2f, theme.warn.brighten(1.35f), true);
+                    }
+                    // Subtle animated score bar along bottom of cell
+                    float bw_max = std::max(8.0f, cr.w - 16.0f);
+                    cv.fillRoundedRect(cr.x + 8.0f, cr.y + cr.h - 7.0f, bw_max, 3.5f, 1.5f, ColorRGBA{8, 12, 22, 220});
+                    cv.fillRoundedRect(cr.x + 8.0f, cr.y + cr.h - 7.0f,
+                                       bw_max * std::clamp(ba->technique_score / 100.0f, 0.05f, 1.0f),
+                                       3.5f, 1.5f, ps.trashed ? theme.fg_muted : vcol);
                 }
             }
         }
 
-        // Fall back to effective bar audit if no pass-specific bar audit is selected
         if (!inspected_bar && !state.bar_audits.empty()) {
             for (const auto& ba : state.bar_audits) {
                 if (ba.bar_index == state.selected_comp_bar) {
@@ -2735,21 +3506,44 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
             if (!inspected_bar) inspected_bar = &state.bar_audits.front();
         }
 
-        // Inspector Footer (y: 660..818)
-        cv.fillRoundedRect(296.0f, 660.0f, 848.0f, 158.0f, 10.0f,
-                           theme.bg_panel_elev, theme.border_subtle, 1.2f);
+        // Inspector Footer (y: 658..818)
+        cv.fillGlassCard(296.0f, 658.0f, 848.0f, 160.0f, 12.0f,
+                         theme.bg_panel_elev, theme.border_subtle, 1.15f, 0.0f, 28);
         if (inspected_bar) {
             ColorRGBA icol = auditVerdictColor(inspected_bar->verdict);
             int b_disp = chart.beatToBarNumber(inspected_bar->start_beat);
-            char hdr[128];
-            std::snprintf(hdr, sizeof(hdr), "BAR %d  |  %s  |  TECH %.0f  |  DI %.0f  |  DI FLAG: %s",
-                          b_disp, inspected_bar->verdict.c_str(),
-                          static_cast<double>(inspected_bar->technique_score),
-                          static_cast<double>(inspected_bar->di_score),
-                          inspected_bar->di_flag.c_str());
-            cv.drawTextClipped(314, 676, 812, hdr, icol.brighten(1.3f), 1, true);
+            const char* pretty_verdict = (inspected_bar->verdict == "REDO_PUNCH_IN") ? "REDO PUNCH-IN"
+                                         : ((inspected_bar->verdict == "TIGHTEN") ? "TIGHTEN" : "KEEP");
 
-            cv.drawTextClipped(314, 706, 812,
+            // Human-readable bar + verdict pill
+            char bar_pill[32];
+            std::snprintf(bar_pill, sizeof(bar_pill), "BAR %d", b_disp);
+            cv.fillRoundedRect(314.0f, 672.0f, 68.0f, 24.0f, 6.0f, theme.accent.withAlpha(54), theme.accent, 1.0f);
+            cv.drawTextCentered(348, 678, 60, bar_pill, ColorRGBA{255, 255, 255, 255}, 1, true);
+
+            cv.fillRoundedRect(390.0f, 672.0f, 138.0f, 24.0f, 6.0f, icol.withAlpha(64), icol.brighten(1.2f), 1.1f);
+            cv.drawTextCentered(459, 678, 130, pretty_verdict, icol.brighten(1.35f), 1, true);
+
+            // Tech & DI mini progress gauges
+            char t_lbl[32], d_lbl[32];
+            std::snprintf(t_lbl, sizeof(t_lbl), "TECH %.0f", static_cast<double>(inspected_bar->technique_score));
+            std::snprintf(d_lbl, sizeof(d_lbl), "DI %.0f", static_cast<double>(inspected_bar->di_score));
+            cv.drawTextClipped(544, 678, 84, t_lbl, theme.cyan.brighten(1.25f), 1, true);
+            cv.fillRoundedRect(628.0f, 681.0f, 88.0f, 7.0f, 3.5f, ColorRGBA{10, 15, 28, 230});
+            cv.fillRoundedRect(628.0f, 681.0f, 88.0f * std::clamp(inspected_bar->technique_score / 100.0f, 0.04f, 1.0f),
+                               7.0f, 3.5f, theme.cyan);
+
+            cv.drawTextClipped(732, 678, 68, d_lbl, theme.ok.brighten(1.25f), 1, true);
+            cv.fillRoundedRect(800.0f, 681.0f, 88.0f, 7.0f, 3.5f, ColorRGBA{10, 15, 28, 230});
+            cv.fillRoundedRect(800.0f, 681.0f, 88.0f * std::clamp(inspected_bar->di_score / 100.0f, 0.04f, 1.0f),
+                               7.0f, 3.5f, (inspected_bar->di_flag == "CLIPPED") ? theme.danger : theme.ok);
+
+            if (!inspected_bar->di_flag.empty() && inspected_bar->di_flag != "OK") {
+                cv.fillRoundedRect(904.0f, 672.0f, 118.0f, 24.0f, 6.0f, theme.danger.withAlpha(68), theme.danger, 1.0f);
+                cv.drawTextCentered(963, 678, 110, "DI: " + inspected_bar->di_flag, theme.danger.brighten(1.35f), 1, true);
+            }
+
+            cv.drawTextClipped(314, 712, 812,
                                "COACH: " + (inspected_bar->short_cue.empty() ? std::string("Clean take") : inspected_bar->short_cue),
                                theme.fg_primary, 1, true);
 
@@ -2757,62 +3551,293 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                 !inspected_bar->amp_rig_hint.empty()
                     ? inspected_bar->amp_rig_hint
                     : (inspected_pass ? inspected_pass->best_amp_rig : state.latest_amp_rig));
-            cv.drawTextClipped(314, 734, 560, rig_str, theme.cyan.brighten(1.25f), 1, false);
-            cv.drawTextClipped(314, 766, 560,
-                               "Click * to boost (+8%) or X to exclude pass from auto-comp",
+            cv.drawTextClipped(314, 742, 560, rig_str, theme.cyan.brighten(1.25f), 1, false);
+            cv.drawTextClipped(314, 774, 560,
+                               "Star boosts pass (+8%)  |  Trash excludes pass from auto-comp",
                                theme.fg_muted, 1, false);
 
             // Prominent 1-Click PUNCH-IN REDO Button
             const auto& pb = CoachHitboxes::kComperPunchInBtn;
+            const bool pb_hov = isHovered(pb);
             ColorRGBA pcol = (inspected_bar->verdict == "KEEP") ? theme.accent : icol;
-            cv.fillRoundedRect(pb.x, pb.y, pb.w, pb.h, 8.0f,
-                               pcol.withAlpha(82), pcol.brighten(1.3f), 1.6f);
+            cv.fillGlassCard(pb.x, pb.y, pb.w, pb.h, 9.0f,
+                             pcol.withAlpha(pb_hov ? 112 : 84), pcol.brighten(1.3f), 1.5f, pb_hov ? 0.8f : 0.0f, 44);
             char pbtn[48];
             std::snprintf(pbtn, sizeof(pbtn), "PUNCH-IN REDO BAR %d", b_disp);
             cv.drawTextCentered(static_cast<int>(pb.x + 0.5f * pb.w), static_cast<int>(pb.y + 16.0f),
                                 static_cast<int>(pb.w - 12.0f), pbtn, ColorRGBA{255, 255, 255, 255}, 1, true);
         } else {
-            cv.drawTextClipped(314, 718, 812, "No bar technique audits yet - play a loop pass or run bin/nova-audit-riff --push-overlay",
+            cv.drawTextClipped(314, 718, 812, "No bar technique audits yet - record a loop pass to populate take scores.",
                                theme.fg_muted, 1, false);
         }
     }
 
     // ========================================================================
-    // ZONE F: '?' Full Keyboard Shortcut Modal Overlay (when toggled)
+    // ZONE E4: Precision Chromatic Tuner & String Reference Focus View (tuner_focus)
+    // ========================================================================
+    if (state.tuner_focus && !state.show_comper_overlay && !state.show_help_overlay) {
+        const float mt = std::clamp(anim.tuner_modal_t > 0.01f ? anim.tuner_modal_t : 1.0f, 0.0f, 1.0f);
+        cv.fillScrim(5, 8, 16, static_cast<uint8_t>(188.0f * mt));
+        cv.fillSoftShadow(280.0f, 152.0f, 880.0f, 682.0f, 16.0f, mt);
+        cv.fillGlassCard(280.0f, 152.0f, 880.0f, 682.0f, 16.0f,
+                         ColorRGBA{12, 18, 32, 252}, theme.accent.withAlpha(220), 1.6f, 0.0f, 44);
+        cv.drawTextClipped(304, 174, 440, "PRECISION CHROMATIC TUNER", theme.accent.brighten(1.3f), 1, true);
+
+        // Tuning Select Dropdown right inside the Tuner Header
+        {
+            const auto& tr = SelectHitboxes::kTunerTuning;
+            cv.drawSelectControl(tr.x, tr.y, tr.w, tr.h, tuningShortLabel(chart),
+                                 theme.fg_primary, theme.accent, theme,
+                                 state.open_select == HighwayHudState::SelectId::TunerTuning,
+                                 isHovered(tr), selectOpenT(HighwayHudState::SelectId::TunerTuning));
+        }
+
+        // Close Button
+        const auto& cl = CoachHitboxes::kModalCloseBtn;
+        const bool cl_hov = isHovered(cl);
+        cv.fillGlassCard(cl.x, cl.y, cl.w, cl.h, 8.0f,
+                         theme.bg_panel_elev, theme.border_subtle, 1.1f, cl_hov ? 0.9f : 0.0f, 30);
+        cv.drawTextCentered(static_cast<int>(cl.x + 0.5f * cl.w), static_cast<int>(cl.y + 10.0f),
+                            static_cast<int>(cl.w - 6.0f), "Done  [T]", theme.fg_primary, 1, false);
+
+        // Hero Note Readout + Radial Glow + Hz & Cents Pill
+        if (state.pitch_detected) {
+            cv.fillRadialGlow(720.0f, 296.0f, 190.0f, 92.0f, tune_col, 0.28f);
+        }
+        cv.fillGlassCard(570.0f, 224.0f, 300.0f, 136.0f, 18.0f,
+                         ColorRGBA{9, 14, 26, 245}, tune_col.withAlpha(220), 1.8f, 0.0f, 36);
+        cv.drawTextCentered(720, 246, 260, note_str, theme.fg_primary, 4, true);
+
+        char hero_sub[96];
+        if (state.pitch_detected) {
+            double hz = 440.0 * std::pow(2.0, ((static_cast<double>(state.detected_midi) + disp_cents / 100.0) - 69.0) / 12.0);
+            std::snprintf(hero_sub, sizeof(hero_sub), "%+.1f cents  |  %.1f Hz", disp_cents, hz);
+        } else {
+            std::snprintf(hero_sub, sizeof(hero_sub), "Pluck a string to lock pitch");
+        }
+        cv.drawTextCentered(720, 326, 280, hero_sub, tune_col.brighten(1.28f), 1, true);
+
+        // Wide Precision Cents Meter (-50 .. 0 .. +50 ct)
+        const float tm_x = 340.0f;
+        const float tm_w = 760.0f;
+        const float tm_cx = tm_x + 0.5f * tm_w;
+        const float tm_y = 392.0f;
+        cv.fillRoundedRect(tm_x, tm_y, tm_w, 44.0f, 11.0f, ColorRGBA{8, 12, 22, 246}, theme.border_subtle, 1.1f);
+        // Sweet spot (+-5c)
+        float sweet_hw = tm_w * 0.05f;
+        cv.fillRoundedRect(tm_cx - sweet_hw, tm_y + 4.0f, sweet_hw * 2.0f, 36.0f, 6.0f, theme.ok.withAlpha(56));
+        for (int c = -50; c <= 50; c += 10) {
+            float tx = tm_cx + (static_cast<float>(c) / 50.0f) * (0.5f * tm_w - 22.0f);
+            bool is_zero = (c == 0);
+            cv.drawLineAA(tx, is_zero ? (tm_y + 3.0f) : (tm_y + 12.0f),
+                          tx, is_zero ? (tm_y + 41.0f) : (tm_y + 32.0f),
+                          is_zero ? 2.2f : 1.2f,
+                          is_zero ? theme.ok.brighten(1.2f) : theme.border_subtle);
+            if (c == -50 || c == -20 || c == 0 || c == 20 || c == 50) {
+                char tc[16];
+                if (c == 0) std::snprintf(tc, sizeof(tc), "0c");
+                else std::snprintf(tc, sizeof(tc), "%+dc", c);
+                cv.drawTextCentered(static_cast<int>(tx), static_cast<int>(tm_y + 52.0f), 46, tc,
+                                    is_zero ? theme.ok.brighten(1.2f) : theme.fg_muted, 1, false);
+            }
+        }
+        if (state.pitch_detected) {
+            float nx = tm_cx + static_cast<float>(std::clamp(disp_cents / 50.0, -1.0, 1.0)) * (0.5f * tm_w - 22.0f);
+            cv.fillRadialGlow(nx, tm_y + 22.0f, 26.0f, 20.0f, tune_col, 0.55f);
+            cv.drawLineAA(nx, tm_y - 3.0f, nx, tm_y + 47.0f, 4.4f, tune_col.brighten(1.35f));
+        }
+
+        // Active Tuning String Reference Cards (highlights nearest target string automatically!)
+        cv.drawTextClipped(340, 486, 760, "ACTIVE TUNING STRINGS (CLOSEST TARGET HIGHLIGHTED)", theme.fg_muted, 1, false);
+        int nearest_s = -1;
+        double nearest_semi = 999.0;
+        if (state.pitch_detected) {
+            double det_cont = static_cast<double>(state.detected_midi) + disp_cents / 100.0;
+            for (int s = 0; s < n_strings; ++s) {
+                int tgt_m = (s < static_cast<int>(chart.tuning.size())) ? chart.tuning[static_cast<size_t>(s)] : (40 + s * 5);
+                if (n_strings == 4 && tgt_m >= 38) tgt_m -= 12; // Sounding bass octave E1=28..G2=43
+                double d = std::fabs(det_cont - static_cast<double>(tgt_m));
+                if (d < nearest_semi) {
+                    nearest_semi = d;
+                    nearest_s = s;
+                }
+            }
+            if (nearest_semi > 4.5) nearest_s = -1;
+        }
+
+        const float card_gap = 12.0f;
+        const float card_w = (760.0f - card_gap * static_cast<float>(n_strings - 1)) / static_cast<float>(n_strings);
+        for (int s = 0; s < n_strings; ++s) {
+            float sx = 340.0f + static_cast<float>(s) * (card_w + card_gap);
+            ColorRGBA scol = theme.string_colors[static_cast<size_t>(s)];
+            bool is_near = (s == nearest_s);
+            int tgt_m = (s < static_cast<int>(chart.tuning.size())) ? chart.tuning[static_cast<size_t>(s)] : (40 + s * 5);
+            if (n_strings == 4 && tgt_m >= 38) tgt_m -= 12;
+            double tgt_hz = 440.0 * std::pow(2.0, (static_cast<double>(tgt_m) - 69.0) / 12.0);
+
+            cv.fillGlassCard(sx, 512.0f, card_w, 128.0f, 11.0f,
+                             is_near ? scol.withAlpha(56) : theme.bg_panel_elev,
+                             is_near ? scol.brighten(1.3f) : scol.withAlpha(140),
+                             is_near ? 2.0f : 1.1f, 0.0f, 32);
+            char str_no[24];
+            std::snprintf(str_no, sizeof(str_no), "STR %d", n_strings - s);
+            cv.drawTextCentered(static_cast<int>(sx + 0.5f * card_w), 526, static_cast<int>(card_w - 8.0f),
+                                str_no, theme.fg_muted, 1, false);
+            cv.drawTextCentered(static_cast<int>(sx + 0.5f * card_w), 554, static_cast<int>(card_w - 8.0f),
+                                midiToNoteName(tgt_m), is_near ? ColorRGBA{255, 255, 255, 255} : scol.brighten(1.25f), 2, true);
+            char hz_s[32];
+            std::snprintf(hz_s, sizeof(hz_s), "%.1f Hz", tgt_hz);
+            cv.drawTextCentered(static_cast<int>(sx + 0.5f * card_w), 604, static_cast<int>(card_w - 8.0f),
+                                hz_s, theme.fg_muted, 1, false);
+        }
+
+        // Wide Live Bend Pitch Meter (y: 676..800)
+        cv.fillGlassCard(340.0f, 672.0f, 760.0f, 122.0f, 12.0f,
+                         theme.bg_panel_elev, theme.border_subtle, 1.1f, 0.0f, 26);
+        cv.drawTextClipped(362, 688, 300, "LIVE STRING BEND MONITOR", theme.fg_muted, 1, false);
+        cv.drawTextClipped(860, 688, 220, bend_lbl, theme.warm.brighten(1.25f), 1, true);
+        cv.fillRoundedRect(362.0f, 718.0f, 716.0f, 30.0f, 8.0f, ColorRGBA{8, 12, 22, 245}, theme.border_subtle, 1.0f);
+        if (disp_bend > 1.0) {
+            float bw = 712.0f * static_cast<float>(std::clamp(disp_bend / 300.0, 0.0, 1.0));
+            cv.fillRoundedRect(364.0f, 720.0f, bw, 26.0f, 6.0f, theme.warm.withAlpha(215));
+        }
+        for (int b_step = 1; b_step <= 3; ++b_step) {
+            float bx = 364.0f + 712.0f * (static_cast<float>(b_step) / 3.0f);
+            cv.drawLineAA(bx, 714.0f, bx, 752.0f, 1.5f, theme.border_subtle);
+            static const char* kBLbls[3] = {"+100c (Half)", "+200c (Whole)", "+300c (1.5)"};
+            cv.drawTextCentered(static_cast<int>(bx - (b_step == 3 ? 42.0f : 0.0f)), 760, 130,
+                                kBLbls[b_step - 1], theme.fg_muted, 1, false);
+        }
+    }
+
+    // ========================================================================
+    // ZONE F: Keyboard Shortcuts Modal Overlay (100% Unclipped + Scrim + Close)
     // ========================================================================
     if (state.show_help_overlay) {
-        cv.fillRoundedRect(330.0f, 190.0f, 780.0f, 470.0f, 16.0f,
-                           ColorRGBA{10, 15, 28, 246}, theme.accent, 2.0f);
-        cv.drawTextCentered(720, 214, 720, "NOVA RIFF  -  KEYBOARD SHORTCUTS", theme.accent.brighten(1.3f), 2, true);
+        const float mt = std::clamp(anim.help_modal_t > 0.01f ? anim.help_modal_t : 1.0f, 0.0f, 1.0f);
+        cv.fillScrim(5, 8, 16, static_cast<uint8_t>(188.0f * mt));
+        cv.fillSoftShadow(280.0f, 152.0f, 880.0f, 682.0f, 16.0f, mt);
+        cv.fillGlassCard(280.0f, 152.0f, 880.0f, 682.0f, 16.0f,
+                         ColorRGBA{12, 18, 32, 252}, theme.accent.withAlpha(220), 1.6f, 0.0f, 44);
+        cv.drawTextClipped(308, 174, 620, "NOVA RIFF  -  KEYBOARD SHORTCUTS", theme.accent.brighten(1.3f), 1, true);
+
+        const auto& cl = CoachHitboxes::kModalCloseBtn;
+        const bool cl_hov = isHovered(cl);
+        cv.fillGlassCard(cl.x, cl.y, cl.w, cl.h, 8.0f,
+                         theme.bg_panel_elev, theme.border_subtle, 1.1f, cl_hov ? 0.9f : 0.0f, 30);
+        cv.drawTextCentered(static_cast<int>(cl.x + 0.5f * cl.w), static_cast<int>(cl.y + 10.0f),
+                            static_cast<int>(cl.w - 6.0f), "Done  [?]", theme.fg_primary, 1, false);
+
+        // Two spacious Apple-style grouped cards (each 408px wide -> zero truncation!)
+        cv.fillGlassCard(304.0f, 222.0f, 408.0f, 488.0f, 12.0f, theme.bg_panel_elev, theme.border_subtle, 1.0f, 0.0f, 24);
+        cv.fillGlassCard(728.0f, 222.0f, 408.0f, 488.0f, 12.0f, theme.bg_panel_elev, theme.border_subtle, 1.0f, 0.0f, 24);
+
+        cv.drawTextClipped(324, 240, 368, "PLAYBACK & PRACTICE", theme.cyan.brighten(1.25f), 1, true);
+        cv.drawTextClipped(748, 240, 368, "COMPER, TUNER & VIEW", theme.warm.brighten(1.25f), 1, true);
 
         const std::pair<const char*, const char*> kLeftKeys[] = {
-            {"[SPACE]", "Toggle Bitwig / Standalone Play & Pause"},
-            {"[P]", "Toggle Practice Mode (Slow Bitwig & Highway)"},
-            {"[[ / ]]", "Adjust Practice Speed -5% / +5% (Syncs BPM)"},
-            {"[- / =]", "Shift Bitwig Arranger Loop -4 / +4 Bars"},
-            {"[W]", "Toggle Wait-For-Note Freeze Practice Mode"},
-            {"[1 .. 5]", "Live Rocksmith Dynamic Difficulty Recompile"},
+            {"SPACE",  "Play or pause Bitwig & highway"},
+            {"P",      "Toggle Practice slow-down mode"},
+            {"[ / ]",  "Nudge speed -5% or +5%"},
+            {"- / =",  "Shift loop range -4 / +4 bars"},
+            {"W",      "Toggle Wait-For-Note freeze"},
+            {"1 .. 5", "Set Dynamic Difficulty 1 to 5"},
         };
         const std::pair<const char*, const char*> kRightKeys[] = {
-            {"[C]", "Drop Multi-Pass Stitched Auto-Comp to Bitwig"},
-            {"[G]", "Open / Close Loop Comper & Technique Auditor"},
-            {"[M]", "Toggle Re-Comp Replace Old Clip vs Layer"},
-            {"[I]", "Invert String Order (Rocksmith vs Tab)"},
-            {"[T]", "Toggle Precision Cents Tuner Focus"},
-            {"[?] / [Q]", "Toggle Help Overlay  |  Quit NOVA Riff"},
+            {"C",      "Drop stitched comp clip to DAW"},
+            {"G",      "Open or close Loop Comper view"},
+            {"M",      "Switch Replace vs Layer mode"},
+            {"I",      "Flip Rocksmith vs Tab strings"},
+            {"T",      "Open Precision Chromatic Tuner"},
+            {"? / Q",  "Toggle shortcuts  |  Quit app"},
         };
 
         for (int i = 0; i < 6; ++i) {
-            int ry = 276 + i * 54;
-            cv.fillRoundedRect(360.0f, static_cast<float>(ry), 96.0f, 32.0f, 7.0f,
-                               theme.bg_panel_elev, theme.accent.withAlpha(160), 1.0f);
-            cv.drawTextCentered(408, ry + 10, 88, kLeftKeys[i].first, theme.warm.brighten(1.2f), 1, false);
-            cv.drawTextClipped(468, ry + 10, 246, kLeftKeys[i].second, theme.fg_primary, 1, false);
+            int ry = 278 + i * 68;
+            cv.fillGlassCard(324.0f, static_cast<float>(ry), 84.0f, 34.0f, 7.0f,
+                             ColorRGBA{10, 15, 28, 242}, theme.accent.withAlpha(175), 1.1f, 0.0f, 24);
+            cv.drawTextCentered(366, ry + 11, 76, kLeftKeys[i].first, theme.warm.brighten(1.28f), 1, true);
+            cv.drawTextClipped(420, ry + 11, 284, kLeftKeys[i].second, theme.fg_primary, 1, false);
 
-            cv.fillRoundedRect(732.0f, static_cast<float>(ry), 96.0f, 32.0f, 7.0f,
-                               theme.bg_panel_elev, theme.accent.withAlpha(160), 1.0f);
-            cv.drawTextCentered(780, ry + 10, 88, kRightKeys[i].first, theme.warm.brighten(1.2f), 1, false);
-            cv.drawTextClipped(840, ry + 10, 252, kRightKeys[i].second, theme.fg_primary, 1, false);
+            cv.fillGlassCard(748.0f, static_cast<float>(ry), 84.0f, 34.0f, 7.0f,
+                             ColorRGBA{10, 15, 28, 242}, theme.accent.withAlpha(175), 1.1f, 0.0f, 24);
+            cv.drawTextCentered(790, ry + 11, 76, kRightKeys[i].first, theme.warm.brighten(1.28f), 1, true);
+            cv.drawTextClipped(844, ry + 11, 284, kRightKeys[i].second, theme.fg_primary, 1, false);
+        }
+
+        // Helpful tip footer banner
+        cv.fillGlassCard(304.0f, 728.0f, 832.0f, 84.0f, 12.0f,
+                         theme.accent.withAlpha(24), theme.accent.withAlpha(140), 1.1f, 0.0f, 22);
+        cv.drawTextCentered(720, 748, 800,
+                            "All settings (Instrument, Tuning, Speed, Difficulty, String Order, Amp Rig & Drop Mode)",
+                            theme.fg_primary, 1, true);
+        cv.drawTextCentered(720, 774, 800,
+                            "are also clickable via the styled Select dropdowns in the header and side panels.",
+                            theme.fg_muted, 1, false);
+    }
+
+    // ========================================================================
+    // TOP-MOST LAYER: Floating Animated Select Dropdown Popover Menu
+    // ========================================================================
+    {
+        const auto active_sel = (state.open_select != HighwayHudState::SelectId::None)
+                                    ? state.open_select
+                                    : anim.animating_select;
+        const float raw_t = (state.open_select != HighwayHudState::SelectId::None && !state.ui_anim.initialized)
+                                ? 1.0f
+                                : anim.dropdown_open_t;
+        if (active_sel != HighwayHudState::SelectId::None && raw_t > 0.02f) {
+            const auto opts = selectOptions(active_sel, chart, state);
+            if (!opts.empty()) {
+                bool opens_up = false;
+                UiRect full_menu = selectMenuRect(active_sel, opts.size(), &opens_up);
+                // Smooth ease-out cubic reveal
+                const float inv_t = 1.0f - std::clamp(raw_t, 0.0f, 1.0f);
+                const float ease_t = 1.0f - inv_t * inv_t * inv_t;
+                const float anim_h = std::max(24.0f, full_menu.h * (0.25f + 0.75f * ease_t));
+                const float anim_y = opens_up ? (full_menu.y + full_menu.h - anim_h) : full_menu.y;
+                const uint8_t pop_a = static_cast<uint8_t>(std::clamp(250.0f * ease_t, 0.0f, 250.0f));
+
+                cv.fillSoftShadow(full_menu.x, anim_y, full_menu.w, anim_h, 11.0f, ease_t);
+                cv.fillGlassCard(full_menu.x, anim_y, full_menu.w, anim_h, 11.0f,
+                                 ColorRGBA{14, 21, 38, pop_a},
+                                 theme.accent.withAlpha(static_cast<uint8_t>(225.0f * ease_t)),
+                                 1.4f, 0.0f, static_cast<uint8_t>(48.0f * ease_t));
+
+                if (ease_t > 0.35f) {
+                    const float text_a_f = std::clamp((ease_t - 0.35f) / 0.65f, 0.0f, 1.0f);
+                    const uint8_t ta = static_cast<uint8_t>(255.0f * text_a_f);
+                    for (size_t i = 0; i < opts.size(); ++i) {
+                        UiRect orct = selectOptionRect(active_sel, opts.size(), i);
+                        if (orct.y < anim_y + 2.0f || orct.y + orct.h > anim_y + anim_h - 2.0f) continue;
+
+                        const bool is_hov = (static_cast<int>(i) == state.hovered_select_option) ||
+                                            orct.contains(state.mouse_x, state.mouse_y);
+                        const bool is_sel = opts[i].selected;
+
+                        if (is_hov) {
+                            cv.fillRoundedRect(orct.x, orct.y, orct.w, orct.h, 7.0f,
+                                               theme.accent.withAlpha(static_cast<uint8_t>(96.0f * text_a_f)),
+                                               theme.accent.withAlpha(static_cast<uint8_t>(185.0f * text_a_f)), 1.0f);
+                        } else if (is_sel) {
+                            cv.fillRoundedRect(orct.x, orct.y, orct.w, orct.h, 7.0f,
+                                               theme.accent.withAlpha(static_cast<uint8_t>(44.0f * text_a_f)));
+                        }
+
+                        ColorRGBA lcol = (is_hov || is_sel) ? ColorRGBA{255, 255, 255, ta}
+                                                            : theme.fg_primary.withAlpha(ta);
+                        cv.drawTextClipped(static_cast<int>(orct.x + 10.0f),
+                                           static_cast<int>(orct.y + 8.0f),
+                                           static_cast<int>(orct.w - 32.0f),
+                                           opts[i].label, lcol, 1, is_sel || is_hov);
+
+                        if (is_sel) {
+                            cv.drawCheckIcon(orct.x + orct.w - 15.0f, orct.y + 0.5f * orct.h,
+                                             10.0f, theme.accent.brighten(1.35f).withAlpha(ta));
+                        }
+                    }
+                }
+            }
         }
     }
 

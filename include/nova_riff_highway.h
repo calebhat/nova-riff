@@ -167,8 +167,62 @@ struct HighwayHudState {
     bool show_comper_overlay = false;
     int selected_comp_pass = 0;
     int selected_comp_bar = 0;
+    int comper_filter_mode = 0; // 0=All, 1=Starred, 2=Clean(KEEP), 3=Needs Redo
+    int comper_sort_mode = 0;   // 0=Pass Order, 1=Highest Tech, 2=Highest DI
     std::vector<CompPassSummary> comp_passes;
     std::array<uint8_t, 32> comp_winning_pass{};
+
+    // Styled Amp Rig profile selection (empty = Auto Fit from auditor)
+    std::string selected_amp_rig_override;
+
+    // Styled Select Dropdown & 60fps UI-Thread-Only Micro-Animation State
+    enum class SelectId : int {
+        None = 0,
+        Instrument,
+        Tuning,
+        StringView,
+        DropMode,
+        AmpRig,
+        PracticeSpeed,
+        Difficulty,
+        ComperFilter,
+        ComperSort,
+        TunerTuning,
+    };
+
+    SelectId open_select = SelectId::None;
+    int hovered_select_option = -1;
+
+    // Pointer hover & press state in canonical 1440x900 coordinates (UI thread only)
+    float mouse_x = -1000.0f;
+    float mouse_y = -1000.0f;
+    bool mouse_down = false;
+
+    struct UiAnimState {
+        bool initialized = false;
+        // Sliding top segmented mode pill (0=Highway, 1=Comper, 2=Tuner, 3=Keys)
+        float mode_pill_x = 778.0f;
+        float mode_pill_w = 94.0f;
+        // Smooth toggle switch positions (0..1)
+        float practice_switch_t = 0.0f;
+        float wait_switch_t = 0.0f;
+        float loop_switch_t = 1.0f;
+        // Modal & dropdown smooth reveal (0..1)
+        float dropdown_open_t = 0.0f;
+        SelectId animating_select = SelectId::None;
+        float comper_modal_t = 0.0f;
+        float tuner_modal_t = 0.0f;
+        float help_modal_t = 0.0f;
+        // Smooth DI meter & tuner needle visual interpolation
+        float smooth_di_bar_norm = 0.0f;
+        float smooth_tuner_cents = 0.0f;
+        float smooth_bend_cents = 0.0f;
+        // General interactive hover & press glow intensity (0..1)
+        float hover_glow_t = 0.0f;
+        int hovered_widget_id = 0;
+        int pressed_widget_id = 0;
+    };
+    UiAnimState ui_anim{};
 };
 
 // Offscreen RGB/RGBA Software Framebuffer + OpenGL 3.3 Core Hardware Presenter
@@ -213,6 +267,13 @@ public:
                                        double dt_sec,
                                        bool snap = false);
 
+    // Smooth 60fps UI/OpenGL-thread-only micro-animations (ZERO audio-thread overhead)
+    static void updateUiAnimations(const RiffChart& chart,
+                                   HighwayHudState& state,
+                                   double dt_sec,
+                                   bool snap = false) noexcept;
+    static bool hasActiveUiAnimations(const HighwayHudState& state) noexcept;
+
     // Canonical 1440x900 UI button hitbox descriptor (shared by renderer & mouse handler)
     struct UiRect {
         float x = 0.0f;
@@ -224,27 +285,80 @@ public:
         }
     };
 
+    struct HeaderHitboxes {
+        static constexpr UiRect kInstrumentSelect{146.0f, 20.0f, 164.0f, 36.0f};
+        static constexpr UiRect kModeTrack{774.0f, 19.0f, 388.0f, 38.0f};
+        static constexpr UiRect kModeHighway{778.0f, 23.0f, 94.0f, 30.0f};
+        static constexpr UiRect kModeComper{874.0f, 23.0f, 94.0f, 30.0f};
+        static constexpr UiRect kModeTuner{970.0f, 23.0f, 94.0f, 30.0f};
+        static constexpr UiRect kModeKeys{1066.0f, 23.0f, 92.0f, 30.0f};
+        static constexpr UiRect kPlayPauseBtn{1174.0f, 20.0f, 98.0f, 36.0f};
+        static constexpr UiRect kLoopBtn{1280.0f, 20.0f, 80.0f, 36.0f};
+        static constexpr UiRect kCloseBtn{1370.0f, 20.0f, 40.0f, 36.0f};
+        static constexpr UiRect kDropCompBtn{1146.0f, 82.0f, 260.0f, 48.0f};
+    };
+
+    struct SelectHitboxes {
+        static constexpr UiRect kInstrument{146.0f, 20.0f, 164.0f, 36.0f};
+        static constexpr UiRect kTuning{34.0f, 688.0f, 220.0f, 30.0f};
+        static constexpr UiRect kStringView{34.0f, 740.0f, 220.0f, 30.0f};
+        static constexpr UiRect kDropMode{34.0f, 792.0f, 220.0f, 30.0f};
+        static constexpr UiRect kAmpRig{1184.0f, 274.0f, 224.0f, 28.0f};
+        static constexpr UiRect kPracticeSpeed{1184.0f, 722.0f, 224.0f, 32.0f};
+        static constexpr UiRect kDifficulty{1184.0f, 762.0f, 224.0f, 32.0f};
+        static constexpr UiRect kComperFilter{644.0f, 164.0f, 186.0f, 32.0f};
+        static constexpr UiRect kComperSort{840.0f, 164.0f, 184.0f, 32.0f};
+        static constexpr UiRect kTunerTuning{760.0f, 164.0f, 264.0f, 32.0f};
+    };
+
     struct PracticeHitboxes {
-        static constexpr UiRect kToggleBtn{1324.0f, 704.0f, 84.0f, 26.0f};
-        static constexpr UiRect kSpd50{1184.0f, 764.0f, 52.0f, 28.0f};
-        static constexpr UiRect kSpd75{1240.0f, 764.0f, 52.0f, 28.0f};
-        static constexpr UiRect kSpd85{1296.0f, 764.0f, 52.0f, 28.0f};
-        static constexpr UiRect kSpd100{1352.0f, 764.0f, 56.0f, 28.0f};
-        static constexpr UiRect kStepDown{1184.0f, 798.0f, 56.0f, 28.0f};
-        static constexpr UiRect kStepUp{1244.0f, 798.0f, 56.0f, 28.0f};
-        static constexpr UiRect kWaitBtn{1304.0f, 798.0f, 104.0f, 28.0f};
-        static constexpr UiRect kHelpPill{984.0f, 20.0f, 378.0f, 36.0f};
+        static constexpr UiRect kToggleBtn{1354.0f, 690.0f, 54.0f, 24.0f};
+        static constexpr UiRect kSpeedSelect = SelectHitboxes::kPracticeSpeed;
+        static constexpr UiRect kDiffSelect = SelectHitboxes::kDifficulty;
+        static constexpr UiRect kWaitBtn{1184.0f, 804.0f, 224.0f, 28.0f};
+        static constexpr UiRect kHelpPill = HeaderHitboxes::kModeKeys;
+        static constexpr UiRect kTunerExpandBtn{194.0f, 164.0f, 62.0f, 22.0f};
     };
 
     struct CoachHitboxes {
-        static constexpr UiRect kDiRigPill{1172.0f, 156.0f, 248.0f, 136.0f};
+        static constexpr UiRect kDiRigPill{1172.0f, 156.0f, 248.0f, 156.0f};
         static constexpr UiRect kDiResetBtn{1360.0f, 162.0f, 50.0f, 20.0f};
         static constexpr UiRect kDiMeterBar{1184.0f, 190.0f, 224.0f, 24.0f};
-        static constexpr UiRect kComperToggleBtn{1184.0f, 594.0f, 224.0f, 28.0f};
-        static constexpr UiRect kQuickPunchInBtn{1184.0f, 628.0f, 224.0f, 28.0f};
-        static constexpr UiRect kComperCloseBtn{1044.0f, 166.0f, 96.0f, 28.0f};
+        static constexpr UiRect kComperToggleBtn{1184.0f, 588.0f, 224.0f, 32.0f};
+        static constexpr UiRect kQuickPunchInBtn{1184.0f, 628.0f, 224.0f, 32.0f};
+        static constexpr UiRect kComperCloseBtn{1036.0f, 164.0f, 104.0f, 32.0f};
         static constexpr UiRect kComperPunchInBtn{892.0f, 754.0f, 248.0f, 44.0f};
+        static constexpr UiRect kModalCloseBtn{1036.0f, 164.0f, 104.0f, 32.0f};
     };
+
+    struct SelectOption {
+        std::string label;
+        std::string value;
+        int int_val = 0;
+        bool selected = false;
+    };
+
+    struct TuningPreset {
+        std::string id;
+        std::string label;
+        std::string short_label;
+        std::vector<int> midi_notes; // low-to-high (size 6 for guitar, 4 for bass)
+    };
+
+    static std::vector<TuningPreset> tuningPresetsForInstrument(bool is_bass);
+    static std::string tuningShortLabel(const RiffChart& chart);
+    static bool applyTuningPreset(RiffChart& chart, std::string_view preset_id);
+    static std::string activeAmpRigSlug(const HighwayHudState& state, bool is_bass);
+    static UiRect selectTriggerRect(HighwayHudState::SelectId id) noexcept;
+    static std::vector<SelectOption> selectOptions(HighwayHudState::SelectId id,
+                                                   const RiffChart& chart,
+                                                   const HighwayHudState& state);
+    static UiRect selectMenuRect(HighwayHudState::SelectId id,
+                                 size_t option_count,
+                                 bool* out_opens_upward = nullptr) noexcept;
+    static UiRect selectOptionRect(HighwayHudState::SelectId id,
+                                   size_t option_count,
+                                   size_t option_idx) noexcept;
 
     static UiRect zoneBBarTileRect(int tile_idx, int num_loop_bars) noexcept;
     static UiRect comperStarBtnRect(int row_idx) noexcept;

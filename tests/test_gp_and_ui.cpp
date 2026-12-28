@@ -874,6 +874,122 @@ void testCoachingOverlaysAndComperUi() {
     std::printf("[PASS] 5. Stage 2 Coaching Overlays (DI Rig Pill, Highway Redo Banner, Comper Modal & SHM Audit Sync)\n");
 }
 
+// ============================================================================
+// 6. Styled Select Dropdowns, Tuning Presets, Precision Tuner Focus & 60fps UI Anims
+// ============================================================================
+void testSelectDropdownsTunerAndUiAnimations() {
+    OmarchyTheme theme = OmarchyTheme::loadDefaultOrUser();
+    RiffChart gtr = makeShowcaseGuitarChart();
+    RiffChart bass = makeShowcaseBassChart();
+    HighwayRenderer renderer;
+
+    auto inBounds = [](const HighwayRenderer::UiRect& r) {
+        return r.x >= 0.0f && r.y >= 0.0f && r.w > 0.0f && r.h > 0.0f &&
+               (r.x + r.w) <= 1440.0f && (r.y + r.h) <= 900.0f;
+    };
+
+    HighwayHudState st;
+    st.current_beat = gtr.start_beat;
+    st.loop_start_beat = gtr.start_beat;
+    st.loop_end_beat = gtr.start_beat + 16.0;
+    st.pitch_detected = true;
+    st.detected_midi = 40;
+    st.detected_note_name = "E2";
+    st.detected_cents = 1.5;
+
+    // 1. Verify ALL 10 styled Select dropdowns have non-empty options and in-bounds triggers & popovers
+    const std::array<HighwayHudState::SelectId, 10> kAllSelects = {{
+        HighwayHudState::SelectId::Instrument,
+        HighwayHudState::SelectId::Tuning,
+        HighwayHudState::SelectId::StringView,
+        HighwayHudState::SelectId::DropMode,
+        HighwayHudState::SelectId::AmpRig,
+        HighwayHudState::SelectId::PracticeSpeed,
+        HighwayHudState::SelectId::Difficulty,
+        HighwayHudState::SelectId::ComperFilter,
+        HighwayHudState::SelectId::ComperSort,
+        HighwayHudState::SelectId::TunerTuning,
+    }};
+    for (auto sid : kAllSelects) {
+        check(inBounds(HighwayRenderer::selectTriggerRect(sid)), "select trigger in 1440x900 bounds");
+        auto opts = HighwayRenderer::selectOptions(sid, gtr, st);
+        check(opts.size() >= 2u, "select has at least 2 options");
+        auto menu = HighwayRenderer::selectMenuRect(sid, opts.size(), nullptr);
+        check(inBounds(menu), "select popover menu strictly inside 1440x900 bounds");
+        for (size_t i = 0; i < opts.size(); ++i) {
+            check(inBounds(HighwayRenderer::selectOptionRect(sid, opts.size(), i)),
+                  "select option row strictly inside 1440x900 bounds");
+        }
+    }
+
+    // 2. Verify Tuning Presets apply cleanly for Guitar & Bass
+    check(HighwayRenderer::applyTuningPreset(gtr, "drop_d") && gtr.tuning[0] == 38,
+          "Guitar Drop-D tuning preset applied");
+    check(HighwayRenderer::tuningShortLabel(gtr) == "Drop D (DADGBE)", "Guitar Drop-D label");
+    check(HighwayRenderer::applyTuningPreset(bass, "drop_d") && bass.tuning[0] == 38,
+          "Bass Drop-D tuning preset applied");
+    check(HighwayRenderer::tuningShortLabel(bass) == "Drop D (DADG)", "Bass Drop-D label");
+
+    // 3. Verify 60fps UI animation convergence & idle-settled detection (zero idle CPU churn)
+    HighwayRenderer::updateUiAnimations(gtr, st, 0.0, true);
+    check(!HighwayRenderer::hasActiveUiAnimations(st), "Snapped UI animations start settled");
+
+    // Switch to Comper + open PracticeSpeed Select + enable Practice Mode -> animations must activate
+    st.show_comper_overlay = true;
+    st.practice_mode = true;
+    st.open_select = HighwayHudState::SelectId::PracticeSpeed;
+    HighwayRenderer::updateUiAnimations(gtr, st, 1.0 / 60.0, false);
+    check(HighwayRenderer::hasActiveUiAnimations(st), "Animations active mid-transition");
+    check(st.ui_anim.mode_pill_x > HighwayRenderer::HeaderHitboxes::kModeHighway.x &&
+              st.ui_anim.mode_pill_x < HighwayRenderer::HeaderHitboxes::kModeComper.x,
+          "Sliding mode pill smoothly interpolates between Highway and Comper");
+    check(st.ui_anim.dropdown_open_t > 0.05f && st.ui_anim.dropdown_open_t < 0.99f,
+          "Dropdown reveal smoothly interpolates");
+
+    // Step 1.5s at 60fps -> all animations settle cleanly so idle throttling can engage!
+    for (int f = 0; f < 90; ++f) {
+        HighwayRenderer::updateUiAnimations(gtr, st, 1.0 / 60.0, false);
+    }
+    check(!HighwayRenderer::hasActiveUiAnimations(st), "All UI animations settle cleanly after ~1.5s");
+
+    // 4. Verify Precision Chromatic Tuner Focus View & Open Select Popover visibly render
+    std::vector<uint8_t> rgba_base, rgba_tuner, rgba_pop;
+    HighwayHudState base_st;
+    base_st.current_beat = gtr.start_beat;
+    base_st.loop_start_beat = gtr.start_beat;
+    base_st.loop_end_beat = gtr.start_beat + 16.0;
+    HighwayRenderer::updateUiAnimations(gtr, base_st, 0.0, true);
+    renderer.renderToRgbaBuffer(1440, 900, gtr, base_st, theme, rgba_base);
+
+    HighwayHudState tun_st = base_st;
+    tun_st.tuner_focus = true;
+    tun_st.pitch_detected = true;
+    tun_st.detected_midi = 40;
+    tun_st.detected_note_name = "E2";
+    HighwayRenderer::updateUiAnimations(gtr, tun_st, 0.0, true);
+    renderer.renderToRgbaBuffer(1440, 900, gtr, tun_st, theme, rgba_tuner);
+
+    HighwayHudState pop_st = base_st;
+    pop_st.open_select = HighwayHudState::SelectId::PracticeSpeed;
+    HighwayRenderer::updateUiAnimations(gtr, pop_st, 0.0, true);
+    renderer.renderToRgbaBuffer(1440, 900, gtr, pop_st, theme, rgba_pop);
+
+    auto countDiff = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> size_t {
+        size_t d = 0;
+        for (size_t i = 0; i + 3 < a.size(); i += 4) {
+            if (std::abs(int(a[i]) - int(b[i])) + std::abs(int(a[i + 1]) - int(b[i + 1])) +
+                    std::abs(int(a[i + 2]) - int(b[i + 2])) > 12) {
+                ++d;
+            }
+        }
+        return d;
+    };
+    check(countDiff(rgba_base, rgba_tuner) > 100000u, "Precision Chromatic Tuner focus overlay renders visibly");
+    check(countDiff(rgba_base, rgba_pop) > 15000u, "Open Select dropdown popover renders visibly");
+
+    std::printf("[PASS] 6. Styled Select dropdowns (10/10), Tuning presets, Precision Tuner & 60fps UI animations\n");
+}
+
 } // namespace
 
 int main() {
@@ -882,6 +998,7 @@ int main() {
     testThemeAndOffscreenPngRenderer();
     testDynamicBpmAndIpcSync();
     testCoachingOverlaysAndComperUi();
+    testSelectDropdownsTunerAndUiAnimations();
     std::printf("ALL TEST_GP_AND_UI CHECKS PASSED\n");
     return 0;
 }
