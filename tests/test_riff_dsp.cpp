@@ -896,6 +896,123 @@ int main() {
     TEST_ASSERT(measured_allocs == 0u, "Detected %zu heap allocations in RT processBlock!", measured_allocs);
   }
 
+  // ---------------------------------------------------------------------------
+  // 8. Studio Precision Chromatic Tuner (Weak-Fundamental Low E2 & Out-of-Tune Plucks!)
+  // ---------------------------------------------------------------------------
+  {
+    struct TunerCase {
+      const char* name;
+      double target_midi; // fractional MIDI (e.g. 40.0 - 0.35 == Low E2 -35c flat)
+      InstrumentMode mode;
+      bool weak_fundamental; // 1f = -12 dB quieter than 2f (real electric guitar bridge/humbucker!)
+    };
+
+    const TunerCase kCases[] = {
+        {"Guitar Low E2 -42c (weak 1f)", 40.0 - 0.42, InstrumentMode::Guitar, true},
+        {"Guitar Low E2 -18c (weak 1f)", 40.0 - 0.18, InstrumentMode::Guitar, true},
+        {"Guitar Low E2   0c (weak 1f)", 40.0,        InstrumentMode::Guitar, true},
+        {"Guitar Low E2 +16c (weak 1f)", 40.0 + 0.16, InstrumentMode::Guitar, true},
+        {"Guitar Low E2 +38c (weak 1f)", 40.0 + 0.38, InstrumentMode::Guitar, true},
+        {"Guitar Drop-D2 -25c (weak 1f)", 38.0 - 0.25, InstrumentMode::Guitar, true},
+        {"Guitar A2 +14c (weak 1f)",     45.0 + 0.14, InstrumentMode::Guitar, true},
+        {"Guitar D3 -28c",               50.0 - 0.28, InstrumentMode::Guitar, false},
+        {"Guitar G3 +9c",                55.0 + 0.09, InstrumentMode::Guitar, false},
+        {"Guitar B3 -21c",               59.0 - 0.21, InstrumentMode::Guitar, false},
+        {"Guitar E4 +32c",               64.0 + 0.32, InstrumentMode::Guitar, false},
+        {"Bass Low E1 -30c (weak 1f)",   28.0 - 0.30, InstrumentMode::Bass,   true},
+        {"Bass Low E1   0c (weak 1f)",   28.0,        InstrumentMode::Bass,   true},
+        {"Bass Drop-D1 +22c (weak 1f)",  26.0 + 0.22, InstrumentMode::Bass,   true},
+    };
+
+    double max_abs_err_c = 0.0;
+    int total_oct_jumps = 0;
+
+    for (size_t ci = 0; ci < sizeof(kCases) / sizeof(kCases[0]); ++ci) {
+      const auto& tc = kCases[ci];
+      const double f0 = 440.0 * std::pow(2.0, (tc.target_midi - 69.0) / 12.0);
+      const size_t n_samp = static_cast<size_t>(kSr * 0.70); // 700 ms realistic pluck
+      std::vector<float> sig(n_samp, 0.0f);
+      std::mt19937 rng(7000u + static_cast<uint32_t>(ci * 37u));
+      std::uniform_real_distribution<double> ph_dist(0.0, 6.283185307179586);
+      std::normal_distribution<double> noise_dist(0.0, 0.0005); // ~ -66 dBFS cable noise
+
+      double phases[12];
+      for (int h = 0; h < 12; ++h) phases[h] = ph_dist(rng); // arbitrary real pickup phases!
+      const double B = (tc.mode == InstrumentMode::Bass) ? 0.00004 : 0.00003;
+
+      for (size_t n = 0; n < n_samp; ++n) {
+        const double t = static_cast<double>(n) / kSr;
+        double s = noise_dist(rng) + 0.0008 * std::sin(6.283185307179586 * 60.0 * t); // 60 Hz hum!
+        if (n >= 2400) {
+          const double tp = static_cast<double>(n - 2400) / kSr;
+          const double att = 1.0 - std::exp(-tp / 0.0012);
+          for (int h = 1; h <= 10; ++h) {
+            const double fh = f0 * static_cast<double>(h) * std::sqrt(1.0 + B * h * h);
+            if (fh >= 0.45 * kSr) break;
+            double amp = 0.25 / std::pow(static_cast<double>(h), 0.9);
+            if (tc.weak_fundamental) {
+              // Realistic electric guitar bridge/humbucker: 1f is -12 dB quieter than 2f & 3f!
+              if (h == 1) amp = 0.08;
+              else if (h == 2) amp = 0.34;
+              else if (h == 3) amp = 0.28;
+              else if (h == 4) amp = 0.16;
+            }
+            const double dec = std::exp(-tp * (0.9 + 0.45 * h));
+            s += amp * att * dec * std::sin(6.283185307179586 * fh * tp + phases[h - 1]);
+          }
+          // Brief broadband pick click transient
+          s += 0.18 * std::exp(-tp / 0.0015) * std::sin(6.283185307179586 * 2150.0 * tp);
+        }
+        sig[n] = static_cast<float>(s);
+      }
+
+      RiffDspEngine tdsp;
+      tdsp.init(kSr, tc.mode, 512);
+      std::vector<double> errs_c;
+      int oct_jumps = 0;
+      for (size_t pos = 0; pos + 512 <= n_samp; pos += 512) {
+        DspBlockResult r{};
+        tdsp.processBlock(sig.data() + pos, 512, static_cast<int64_t>(pos), 0.0, 120.0, r);
+        // Evaluate once the pluck fills the 4096-sample window (pos >= 2400 + 4096 = 6496)
+        if (pos >= 6656 && r.tuner.pitched) {
+          const double err_c = (static_cast<double>(r.tuner.continuous_midi) - tc.target_midi) * 100.0;
+          if (std::fabs(err_c) > 50.0) ++oct_jumps;
+          errs_c.push_back(err_c);
+        }
+      }
+
+      TEST_ASSERT(!errs_c.empty(), "PrecisionTuner failed to lock on %s!", tc.name);
+      std::sort(errs_c.begin(), errs_c.end());
+      const double med_err_c = errs_c[errs_c.size() / 2];
+      max_abs_err_c = std::max(max_abs_err_c, std::fabs(med_err_c));
+      total_oct_jumps += oct_jumps;
+      std::printf("  %-30s | tgt=%6.2f Hz | frames=%2zu | oct_jumps=%d | med_err=%+5.2f ct\n",
+                  tc.name, f0, errs_c.size(), oct_jumps, med_err_c);
+      TEST_ASSERT(oct_jumps == 0, "Octave jump detected on %s!", tc.name);
+      TEST_ASSERT(std::fabs(med_err_c) <= 2.0, "Tuner error %.2f ct > 2.0 ct on %s!", med_err_c, tc.name);
+    }
+
+    // Idle 60 Hz hum + cable noise (-60 dBFS) must NOT trigger a false note
+    {
+      RiffDspEngine tdsp;
+      tdsp.init(kSr, InstrumentMode::Guitar, 512);
+      std::vector<float> idle(16384, 0.0f);
+      for (size_t n = 0; n < idle.size(); ++n) {
+        idle[n] = static_cast<float>(0.0012 * std::sin(6.283185307179586 * 60.0 * static_cast<double>(n) / kSr));
+      }
+      bool false_trigger = false;
+      for (size_t pos = 0; pos + 512 <= idle.size(); pos += 512) {
+        DspBlockResult r{};
+        tdsp.processBlock(idle.data() + pos, 512, static_cast<int64_t>(pos), 0.0, 120.0, r);
+        if (r.tuner.pitched) false_trigger = true;
+      }
+      TEST_ASSERT(!false_trigger, "Idle 60Hz hum falsely triggered PrecisionTuner!");
+    }
+
+    std::printf("[PASS] 8. PrecisionTuner (Weak-Fundamental Low E2/E1 & Out-of-Tune): oct_jumps=%d, max_err=%.2f ct\n",
+                total_oct_jumps, max_abs_err_c);
+  }
+
   std::printf("=== ALL NOVA RIFF DSP TESTS PASSED ===\n");
   return 0;
 }

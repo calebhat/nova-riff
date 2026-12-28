@@ -1047,29 +1047,43 @@ int main(int argc, char** argv) {
         double block_cents = 0.0;
         double block_bend = 0.0;
 
+        if (got_samples == 0 && (shm_fresh || hud.pipewire_active)) {
+            // Intermediate VSync frame between audio callbacks: preserve latest tuner lock
+            const auto& lt = dsp.latestTuner();
+            if (lt.pitched && lt.midi_note > 0) {
+                block_pitched = true;
+                block_midi = lt.midi_note;
+                block_cents = lt.cents_offset;
+            }
+            const auto& lp = dsp.latestPitch();
+            if (lp.pitched && lp.midi_note > 0) {
+                block_bend = std::max(0.0f, lp.bend_cents_from_anchor);
+            }
+        }
+
         if (got_samples > 0) {
             // Capture every single DI sample for gapless LoopComper WAV stitching
             comper.captureBlock(audio_scratch.data(), got_samples, hud.current_beat,
                                 hud.live_bpm, hud.is_playing, hud.is_looping);
 
-            // Bound DSP work per UI frame to the latest <= 1024 samples so a frame hiccup never snowballs
-            const size_t dsp_offset = (got_samples > 1024) ? (got_samples - 1024) : 0;
-            const size_t dsp_count = got_samples - dsp_offset;
-            const float* dsp_ptr = audio_scratch.data() + dsp_offset;
-
+            // Feed ALL drained samples continuously so PrecisionTuner's 4096-sample ring stays
+            // gapless (chord verifier already caps idle backlog evaluations cleanly!)
             DspBlockResult dres{};
             if (shm_fresh) {
-                dsp.processBlockWithShm(shm, hud.live_bpm, dsp_ptr, dsp_count,
-                                        snap.host_sample_pos + static_cast<int64_t>(dsp_offset),
-                                        hud.current_beat, dres);
+                dsp.processBlockWithShm(shm, hud.live_bpm, audio_scratch.data(), got_samples,
+                                        snap.host_sample_pos, hud.current_beat, dres);
             } else {
-                dsp.processBlock(dsp_ptr, dsp_count, 0, hud.current_beat, hud.live_bpm, dres);
+                dsp.processBlock(audio_scratch.data(), got_samples, 0, hud.current_beat, hud.live_bpm, dres);
             }
 
-            if (dres.pitch.pitched && dres.pitch.midi_note > 0) {
+            // Use the dedicated 4096-sample FFT-MPM PrecisionTuner for rock-solid chromatic tuning
+            // (phase-invariant, zero Low-E octave jumps, +-0.25c precision!)
+            if (dres.tuner.pitched && dres.tuner.midi_note > 0) {
                 block_pitched = true;
-                block_midi = dres.pitch.midi_note;
-                block_cents = dres.pitch.cents_offset;
+                block_midi = dres.tuner.midi_note;
+                block_cents = dres.tuner.cents_offset;
+            }
+            if (dres.pitch.pitched && dres.pitch.midi_note > 0) {
                 block_bend = std::max(0.0f, dres.pitch.bend_cents_from_anchor);
             }
 

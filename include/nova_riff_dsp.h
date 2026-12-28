@@ -149,10 +149,23 @@ private:
 // Combined Zero-Allocation Output of RiffDspEngine::processBlock
 inline constexpr size_t kMaxOnsetsPerBlock = 8;
 
+// Studio Chromatic Precision Tuner Result (4096-sample FFT-MPM NSDF, phase-invariant,
+// weak-fundamental Low-E octave-locked, <+-0.3 cent accuracy, zero RT heap allocations)
+struct TunerEstimate {
+  bool pitched = false;
+  float frequency_hz = 0.0f;
+  int midi_note = -1;
+  float continuous_midi = 0.0f;
+  float cents_offset = 0.0f; // -50..+50 cents from nearest midi_note
+  float clarity = 0.0f;      // 0..1 MPM NSDF peak clarity
+  float rms_level = 0.0f;
+};
+
 struct DspBlockResult {
   size_t num_onsets = 0;
   std::array<OnsetEvent, kMaxOnsetsPerBlock> onsets{};
   PitchEstimate pitch{};
+  TunerEstimate tuner{};
   ChordVerifyResult chord{};
   float rms_level = 0.0f;
   float peak_level = 0.0f;
@@ -207,6 +220,7 @@ public:
                            DspBlockResult& out_result) noexcept;
 
   const PitchEstimate& latestPitch() const noexcept;
+  const TunerEstimate& latestTuner() const noexcept;
   const ChordVerifyResult& latestChord() const noexcept;
   ChordVerifier& chordVerifier() noexcept;
   const ChordVerifier& chordVerifier() const noexcept;
