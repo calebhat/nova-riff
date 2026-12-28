@@ -160,3 +160,9 @@ NOVA Riff gratefully builds on the following MIT-licensed open-source projects:
 - **[Cycfi Q DSP Library](https://github.com/cycfi/q)** — MIT License, Copyright (c) 2014–2026 Joel de Guzman (`third_party/cycfi_q/LICENSE`).
 - **[Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch) & [Signalsmith Linear](https://github.com/Signalsmith-Audio/linear)** — MIT License, Copyright (c) 2022 Geraint Luff / Signalsmith Audio Ltd. (`third_party/signalsmith-stretch/LICENSE`).
 - **Optional Blood `v0.0.24` (`nova_riff_brain`)** — MIT License, zero-heap-allocation Viterbi fretboard solver, dynamic difficulty scaler, and multi-pass comp selector (optional compile-time acceleration with automatic pure C++20 fallback).
+
+---
+
+## Part of the NOVA Open-Source Suite
+
+This repository is part of the modular [**NOVA Open-Source Suite**](https://github.com/calebhat/nova-suite) — [browse all `nova-suite` repositories on GitHub](https://github.com/calebhat?tab=repositories&q=topic:nova-suite).
