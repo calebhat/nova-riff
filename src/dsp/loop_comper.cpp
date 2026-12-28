@@ -1,7 +1,7 @@
 /*
  * MIT License
  *
- * Copyright (c) 2026 Caleb Hattingh / NOVA Open Studio
+ * Copyright (c) 2026 calebhat / NOVA Open Studio
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -27,9 +27,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace nova_riff {
@@ -110,10 +115,131 @@ struct LoopComper::Impl {
   std::array<std::array<float, kMaxCompBars>, kMaxCompPasses> bar_pitch_acc{};
   std::array<std::array<float, kMaxCompBars>, kMaxCompPasses> bar_pocket{};
 
+  // Per-pass curation flags & lock-free per-bar audit scalars (safe for noexcept selectWinningPasses)
+  std::array<std::atomic<bool>, kMaxCompPasses> take_starred{};
+  std::array<std::atomic<bool>, kMaxCompPasses> take_trashed{};
+  std::array<std::atomic<bool>, kMaxCompPasses> take_audit_ready{};
+  std::array<std::array<std::atomic<bool>, kMaxCompBars>, kMaxCompPasses> bar_audit_valid{};
+  std::array<std::array<std::atomic<bool>, kMaxCompBars>, kMaxCompPasses> bar_audit_clipped{};
+  std::array<std::array<std::atomic<float>, kMaxCompBars>, kMaxCompPasses> bar_audit_rest_bleed_db{};
+  std::array<std::array<std::atomic<float>, kMaxCompBars>, kMaxCompPasses> bar_audit_cents_bias{};
+  std::array<std::array<std::atomic<float>, kMaxCompBars>, kMaxCompPasses> bar_audit_fret_buzz{};
+
+  // Off-RT audit structs & external overlay merge (NEVER touched on RT audio thread)
+  mutable std::mutex audit_mutex;
+  std::array<RiffTakeAudit, kMaxCompPasses> take_audits{};
+  std::vector<RiffBarAudit> external_audits;
+
+  // Background worker for automatic off-RT analyze_riff_take() on loop wrap
+  mutable std::mutex pool_mutex;
+  std::atomic<uint32_t> pending_audit_mask{0};
+  std::atomic<bool> worker_busy{false};
+  std::atomic<bool> worker_stop{false};
+  std::mutex worker_cv_mutex;
+  std::condition_variable worker_cv;
+  std::thread worker_thread;
+
   uint32_t active_pass = 0;
   uint32_t recorded_passes = 0;
   bool has_prev_ppq = false;
   double prev_ppq = 0.0;
+
+  void startWorker() {
+    if (worker_thread.joinable()) return;
+    worker_stop.store(false, std::memory_order_release);
+    worker_thread = std::thread([this]() { workerLoop(); });
+  }
+
+  void stopWorker() noexcept {
+    worker_stop.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(worker_cv_mutex);
+    }
+    worker_cv.notify_all();
+    if (worker_thread.joinable()) {
+      worker_thread.join();
+    }
+  }
+
+  void runAuditForPass(size_t pass_idx) {
+    if (pass_idx >= max_passes || pass_idx >= kMaxCompPasses) return;
+
+    std::vector<float> pcm_copy;
+    double sr = 48000.0;
+    bool is_bass = false;
+    float bpm = 120.0f;
+    double start_beat = 0.0;
+    int n_bars = 4;
+
+    {
+      std::lock_guard<std::mutex> plk(pool_mutex);
+      if (pass_idx >= max_passes || !pass_touched[pass_idx] || ram_pool.empty()) {
+        return;
+      }
+      const int64_t exact_frames = computeExactFrames();
+      if (exact_frames <= 0) return;
+      pcm_copy.assign(passPtr(pass_idx), passPtr(pass_idx) + static_cast<size_t>(exact_frames));
+      sr = (sample_rate > 8000.0) ? sample_rate : 48000.0;
+      is_bass = cfg.is_bass;
+      bpm = static_cast<float>(getEffectiveBpm());
+      start_beat = cfg.ppq_loop_start;
+      n_bars = static_cast<int>(computeNumBars());
+    }
+
+    RiffTakeAudit audit = analyze_riff_take(pcm_copy.data(),
+                                            pcm_copy.size(),
+                                            static_cast<int>(std::lround(sr)),
+                                            is_bass,
+                                            bpm,
+                                            start_beat,
+                                            n_bars);
+
+    for (size_t b = 0; b < kMaxCompBars; ++b) {
+      bar_audit_valid[pass_idx][b].store(false, std::memory_order_relaxed);
+    }
+    for (const auto& ba : audit.bar_audits) {
+      if (ba.bar_index >= 0 && static_cast<size_t>(ba.bar_index) < kMaxCompBars) {
+        const size_t bi = static_cast<size_t>(ba.bar_index);
+        bar_audit_clipped[pass_idx][bi].store(ba.clipped || ba.di_flag == "CLIPPED",
+                                              std::memory_order_relaxed);
+        bar_audit_rest_bleed_db[pass_idx][bi].store(ba.rest_bleed_db, std::memory_order_relaxed);
+        bar_audit_cents_bias[pass_idx][bi].store(ba.intonation_cents_bias,
+                                                 std::memory_order_relaxed);
+        bar_audit_fret_buzz[pass_idx][bi].store(ba.fret_buzz_ratio, std::memory_order_relaxed);
+        bar_audit_valid[pass_idx][bi].store(true, std::memory_order_release);
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lk(audit_mutex);
+      take_audits[pass_idx] = std::move(audit);
+    }
+    take_audit_ready[pass_idx].store(true, std::memory_order_release);
+  }
+
+  void drainPendingAudits() {
+    uint32_t mask = pending_audit_mask.exchange(0u, std::memory_order_acq_rel);
+    if (mask == 0u) return;
+    worker_busy.store(true, std::memory_order_release);
+    for (size_t p = 0; p < kMaxCompPasses; ++p) {
+      if ((mask & (1u << p)) != 0u) {
+        runAuditForPass(p);
+      }
+    }
+    worker_busy.store(false, std::memory_order_release);
+  }
+
+  void workerLoop() {
+    while (!worker_stop.load(std::memory_order_acquire)) {
+      if (pending_audit_mask.load(std::memory_order_acquire) != 0u) {
+        drainPendingAudits();
+        continue;
+      }
+      std::unique_lock<std::mutex> lk(worker_cv_mutex);
+      worker_cv.wait_for(lk, std::chrono::milliseconds(4), [this]() {
+        return worker_stop.load(std::memory_order_acquire);
+      });
+    }
+  }
 
   double getEffectiveBpm() const noexcept {
     if (live_bpm_override > 1.0) {
@@ -161,16 +287,25 @@ struct LoopComper::Impl {
   }
 
   void clearTakes() noexcept {
+    pending_audit_mask.store(0u, std::memory_order_release);
     // Only zero passes that were actually touched so resetTakes() stays < 0.1 ms
     for (size_t p = 0; p < max_passes && p < kMaxCompPasses; ++p) {
       if (pass_touched[p] && !ram_pool.empty()) {
         std::memset(ram_pool.data() + p * pass_stride, 0, pass_stride * sizeof(float));
       }
       pass_touched[p] = false;
+      take_starred[p].store(false, std::memory_order_relaxed);
+      take_trashed[p].store(false, std::memory_order_relaxed);
+      take_audit_ready[p].store(false, std::memory_order_relaxed);
       for (size_t b = 0; b < kMaxCompBars; ++b) {
         bar_has_perf_score[p][b] = false;
         bar_pitch_acc[p][b] = 0.0f;
         bar_pocket[p][b] = 0.0f;
+        bar_audit_valid[p][b].store(false, std::memory_order_relaxed);
+        bar_audit_clipped[p][b].store(false, std::memory_order_relaxed);
+        bar_audit_rest_bleed_db[p][b].store(-90.0f, std::memory_order_relaxed);
+        bar_audit_cents_bias[p][b].store(0.0f, std::memory_order_relaxed);
+        bar_audit_fret_buzz[p][b].store(0.0f, std::memory_order_relaxed);
       }
     }
     active_pass = 0;
@@ -276,14 +411,20 @@ struct LoopComper::Impl {
 
 LoopComper::LoopComper() : impl_(std::make_unique<Impl>()) {
   init(48000.0, kMaxCompPasses, kMaxCompBars, 196608);
+  impl_->startWorker();
 }
 
-LoopComper::~LoopComper() = default;
+LoopComper::~LoopComper() {
+  if (impl_) {
+    impl_->stopWorker();
+  }
+}
 
 void LoopComper::init(double sample_rate,
                       size_t max_passes,
                       size_t max_bars,
                       size_t max_frames_per_bar) {
+  std::lock_guard<std::mutex> plk(impl_->pool_mutex);
   impl_->sample_rate = (sample_rate > 8000.0) ? sample_rate : 48000.0;
   impl_->max_passes = std::clamp<size_t>(max_passes, 1, kMaxCompPasses);
   impl_->max_bars = std::clamp<size_t>(max_bars, 1, kMaxCompBars);
@@ -294,9 +435,14 @@ void LoopComper::init(double sample_rate,
   impl_->ram_pool.assign(impl_->max_passes * impl_->pass_stride, 0.0f);
   impl_->pass_touched.fill(false);
   impl_->clearTakes();
+  {
+    std::lock_guard<std::mutex> alk(impl_->audit_mutex);
+    for (auto& a : impl_->take_audits) a = RiffTakeAudit{};
+  }
 }
 
 void LoopComper::configureLoop(const LoopCompConfig& config) {
+  std::lock_guard<std::mutex> plk(impl_->pool_mutex);
   impl_->cfg = config;
   if (config.sample_rate > 8000.0) {
     impl_->sample_rate = config.sample_rate;
@@ -314,6 +460,10 @@ void LoopComper::configureLoop(const LoopCompConfig& config) {
     impl_->ram_pool.assign(impl_->max_passes * impl_->pass_stride, 0.0f);
   }
   impl_->clearTakes();
+  {
+    std::lock_guard<std::mutex> alk(impl_->audit_mutex);
+    for (auto& a : impl_->take_audits) a = RiffTakeAudit{};
+  }
 }
 
 void LoopComper::resetTakes() noexcept {
@@ -387,7 +537,10 @@ void LoopComper::captureBlock(const float* mono_di,
       block_start_ppq >= loop_start - 0.5 && impl_->prev_ppq <= loop_end + 0.5) {
     if (impl_->pass_touched[impl_->active_pass] &&
         (impl_->active_pass + 1u) < static_cast<uint32_t>(impl_->max_passes)) {
+      const uint32_t finished_pass = impl_->active_pass;
       ++impl_->active_pass;
+      // Lock-free zero-alloc trigger for off-RT analyze_riff_take() worker!
+      impl_->pending_audit_mask.fetch_or(1u << finished_pass, std::memory_order_release);
     }
   }
 
@@ -441,7 +594,10 @@ void LoopComper::captureBlock(const float* mono_di,
   if (is_looping && block_end_ppq >= loop_end) {
     if (impl_->pass_touched[impl_->active_pass] &&
         (impl_->active_pass + 1u) < static_cast<uint32_t>(impl_->max_passes)) {
+      const uint32_t finished_pass = impl_->active_pass;
       ++impl_->active_pass;
+      // Lock-free zero-alloc trigger for off-RT analyze_riff_take() worker!
+      impl_->pending_audit_mask.fetch_or(1u << finished_pass, std::memory_order_release);
     }
     impl_->prev_ppq = loop_start + std::fmod(block_end_ppq - loop_start, loop_beats);
   } else {
@@ -497,6 +653,117 @@ BarTakeMetrics LoopComper::getBarMetrics(size_t pass_index, size_t bar_index) co
   return impl_->analyzeBar(pass_index, bar_index);
 }
 
+void LoopComper::set_take_starred(int pass_idx, bool v) noexcept {
+  if (pass_idx < 0 || static_cast<size_t>(pass_idx) >= kMaxCompPasses) return;
+  impl_->take_starred[static_cast<size_t>(pass_idx)].store(v, std::memory_order_release);
+}
+
+void LoopComper::set_take_trashed(int pass_idx, bool v) noexcept {
+  if (pass_idx < 0 || static_cast<size_t>(pass_idx) >= kMaxCompPasses) return;
+  impl_->take_trashed[static_cast<size_t>(pass_idx)].store(v, std::memory_order_release);
+}
+
+bool LoopComper::is_take_starred(int pass_idx) const noexcept {
+  if (pass_idx < 0 || static_cast<size_t>(pass_idx) >= kMaxCompPasses) return false;
+  return impl_->take_starred[static_cast<size_t>(pass_idx)].load(std::memory_order_acquire);
+}
+
+bool LoopComper::is_take_trashed(int pass_idx) const noexcept {
+  if (pass_idx < 0 || static_cast<size_t>(pass_idx) >= kMaxCompPasses) return false;
+  return impl_->take_trashed[static_cast<size_t>(pass_idx)].load(std::memory_order_acquire);
+}
+
+void LoopComper::apply_external_audits(const std::vector<RiffBarAudit>& audits) {
+  std::lock_guard<std::mutex> lk(impl_->audit_mutex);
+  impl_->external_audits = audits;
+}
+
+void LoopComper::clear_external_audits() {
+  std::lock_guard<std::mutex> lk(impl_->audit_mutex);
+  impl_->external_audits.clear();
+}
+
+std::vector<RiffBarAudit> LoopComper::get_external_audits() const {
+  std::lock_guard<std::mutex> lk(impl_->audit_mutex);
+  return impl_->external_audits;
+}
+
+bool LoopComper::has_take_audit(int pass_idx) const noexcept {
+  if (pass_idx < 0 || static_cast<size_t>(pass_idx) >= kMaxCompPasses) return false;
+  return impl_->take_audit_ready[static_cast<size_t>(pass_idx)].load(std::memory_order_acquire);
+}
+
+RiffTakeAudit LoopComper::get_take_audit(int pass_idx) const {
+  if (pass_idx < 0 || static_cast<size_t>(pass_idx) >= kMaxCompPasses) return RiffTakeAudit{};
+  std::lock_guard<std::mutex> lk(impl_->audit_mutex);
+  return impl_->take_audits[static_cast<size_t>(pass_idx)];
+}
+
+std::vector<RiffBarAudit> LoopComper::get_effective_bar_audits() const {
+  const uint32_t n_bars = impl_->computeNumBars();
+  const auto winners = selectWinningPasses();
+
+  std::lock_guard<std::mutex> lk(impl_->audit_mutex);
+  std::vector<RiffBarAudit> merged;
+  merged.reserve(std::max<size_t>(n_bars, impl_->external_audits.size()));
+
+  for (uint32_t b = 0; b < n_bars; ++b) {
+    // External overlay cues (from bin/nova-audit-riff --push-overlay) override matching bar_index
+    bool found_ext = false;
+    for (const auto& ext : impl_->external_audits) {
+      if (ext.bar_index == static_cast<int>(b)) {
+        merged.push_back(ext);
+        found_ext = true;
+        break;
+      }
+    }
+    if (found_ext) continue;
+
+    const size_t w = winners[b];
+    if (w < kMaxCompPasses && impl_->take_audit_ready[w].load(std::memory_order_acquire)) {
+      const auto& ta = impl_->take_audits[w];
+      if (b < ta.bar_audits.size()) {
+        merged.push_back(ta.bar_audits[b]);
+        continue;
+      }
+    }
+    // Fallback: latest pass that has an audit for bar b
+    for (int p = static_cast<int>(impl_->recorded_passes) - 1; p >= 0; --p) {
+      const size_t pi = static_cast<size_t>(p);
+      if (pi < kMaxCompPasses && impl_->take_audit_ready[pi].load(std::memory_order_acquire)) {
+        const auto& ta = impl_->take_audits[pi];
+        if (b < ta.bar_audits.size()) {
+          merged.push_back(ta.bar_audits[b]);
+          break;
+        }
+      }
+    }
+  }
+
+  // Append any external audits whose bar_index lies outside [0..n_bars-1]
+  for (const auto& ext : impl_->external_audits) {
+    if (ext.bar_index < 0 || static_cast<uint32_t>(ext.bar_index) >= n_bars) {
+      merged.push_back(ext);
+    }
+  }
+
+  return merged;
+}
+
+void LoopComper::finalize_pass_audit(int pass_idx) {
+  if (pass_idx < 0 || static_cast<size_t>(pass_idx) >= kMaxCompPasses) return;
+  impl_->pending_audit_mask.fetch_and(~(1u << static_cast<uint32_t>(pass_idx)),
+                                      std::memory_order_acq_rel);
+  impl_->runAuditForPass(static_cast<size_t>(pass_idx));
+}
+
+void LoopComper::wait_for_pending_audits() {
+  impl_->drainPendingAudits();
+  for (int i = 0; i < 100 && impl_->worker_busy.load(std::memory_order_acquire); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
 std::array<uint8_t, kMaxCompBars> LoopComper::selectWinningPasses(
     std::array<float, kMaxCompBars>* out_bar_scores_pct) const noexcept {
   std::array<uint8_t, kMaxCompBars> winners{};
@@ -513,25 +780,41 @@ std::array<uint8_t, kMaxCompBars> LoopComper::selectWinningPasses(
     const int64_t boundary = std::llround(
         static_cast<double>(b) * static_cast<double>(exact_frames) / static_cast<double>(n_bars));
 
-    // First check if at least one unclipped captured pass exists for bar b
+    // Check if at least one non-trashed captured pass (and one non-trashed unclipped pass) exists
+    bool any_non_trashed = false;
     bool any_unclipped = false;
     for (uint32_t p = 0; p < n_passes; ++p) {
       const BarTakeMetrics m = impl_->analyzeBar(p, b);
-      if (m.captured && !m.clipped) {
-        any_unclipped = true;
-        break;
+      if (!m.captured) continue;
+      const bool trashed = impl_->take_trashed[p].load(std::memory_order_acquire);
+      if (!trashed) {
+        any_non_trashed = true;
+        const bool audit_clip =
+            impl_->bar_audit_valid[p][b].load(std::memory_order_acquire) &&
+            impl_->bar_audit_clipped[p][b].load(std::memory_order_relaxed);
+        if (!m.clipped && !audit_clip) {
+          any_unclipped = true;
+        }
       }
     }
 
     uint8_t best_p = 0;
-    float best_score = -1.0f;
+    float best_rank_score = -1.0f;
+    float best_reported_score = 0.0f;
 
     for (uint32_t p = 0; p < n_passes; ++p) {
       const BarTakeMetrics m = impl_->analyzeBar(p, b);
       if (!m.captured) {
         continue;
       }
-      if (any_unclipped && m.clipped) {
+      const bool trashed = impl_->take_trashed[p].load(std::memory_order_acquire);
+      if (any_non_trashed && trashed) {
+        continue; // Skip trashed takes
+      }
+      const bool has_audit = impl_->bar_audit_valid[p][b].load(std::memory_order_acquire);
+      const bool is_clipped =
+          m.clipped || (has_audit && impl_->bar_audit_clipped[p][b].load(std::memory_order_relaxed));
+      if (any_unclipped && is_clipped) {
         continue; // Strictly prefer unclipped takes
       }
 
@@ -558,10 +841,37 @@ std::array<uint8_t, kMaxCompBars> LoopComper::selectWinningPasses(
       }
 
       const float snr_norm = std::clamp(m.snr_db / 36.0f, 0.0f, 1.0f);
-      const float score = 100.0f * (0.45f * m.pitch_chord_accuracy + 0.35f * m.pocket_score +
-                                    0.12f * snr_norm + 0.08f * continuity);
-      if (score > best_score) {
-        best_score = score;
+      float score = 100.0f * (0.45f * m.pitch_chord_accuracy + 0.35f * m.pocket_score +
+                              0.12f * snr_norm + 0.08f * continuity);
+
+      if (is_clipped) {
+        score *= 0.35f;
+      }
+
+      // Penalize severe open-string rest bleed, heavy sharp-fretting bias, and fret buzz
+      if (has_audit) {
+        const float rest_bleed = impl_->bar_audit_rest_bleed_db[p][b].load(std::memory_order_relaxed);
+        const float cents_bias = std::fabs(impl_->bar_audit_cents_bias[p][b].load(std::memory_order_relaxed));
+        const float fret_buzz = impl_->bar_audit_fret_buzz[p][b].load(std::memory_order_relaxed);
+        if (rest_bleed > -30.0f) {
+          score -= std::clamp((rest_bleed + 30.0f) * 1.5f, 0.0f, 22.0f);
+        }
+        if (cents_bias > 14.0f) {
+          score -= std::clamp((cents_bias - 14.0f) * 1.25f, 0.0f, 20.0f);
+        }
+        if (fret_buzz > 0.35f) {
+          score -= std::clamp((fret_buzz - 0.35f) * 35.0f, 0.0f, 14.0f);
+        }
+      }
+
+      float rank_score = std::max(0.0f, score);
+      if (impl_->take_starred[p].load(std::memory_order_acquire)) {
+        rank_score += 8.0f; // +0.08 boost on normalized [0..1] scale for starred takes
+      }
+
+      if (rank_score > best_rank_score) {
+        best_rank_score = rank_score;
+        best_reported_score = std::clamp(rank_score, 0.0f, 100.0f);
         best_p = static_cast<uint8_t>(p);
       }
     }
@@ -569,7 +879,7 @@ std::array<uint8_t, kMaxCompBars> LoopComper::selectWinningPasses(
     winners[b] = best_p;
     prev_winner = best_p;
     if (out_bar_scores_pct) {
-      (*out_bar_scores_pct)[b] = std::max(0.0f, best_score);
+      (*out_bar_scores_pct)[b] = best_reported_score;
     }
   }
 

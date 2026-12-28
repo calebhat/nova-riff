@@ -1,7 +1,7 @@
 /*
  * MIT License
  *
- * Copyright (c) 2026 Caleb Hattingh / NOVA Open Studio
+ * Copyright (c) 2026 calebhat / NOVA Open Studio
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -22,6 +22,7 @@
  * SOFTWARE.
  */
 
+#include "nova_riff_audit.h"
 #include "nova_riff_comper.h"
 #include "nova_riff_dsp.h"
 #include "nova_riff_shm.h"
@@ -30,6 +31,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -260,7 +262,7 @@ int main() {
   // 1. Contract 1 Shared Memory Layout, Seqlock & Dynamic DAW BPM Override (#1346)
   // ---------------------------------------------------------------------------
   {
-    TEST_ASSERT(sizeof(NovaRiffShm) == 1311104, "sizeof(NovaRiffShm) mismatch");
+    TEST_ASSERT(sizeof(NovaRiffShm) == 1376640, "sizeof(NovaRiffShm) mismatch");
     const char* kTestShm = "/nova-riff-dsp-unit-test";
     shm_unlink(kTestShm);
 
@@ -344,7 +346,7 @@ int main() {
     closeRiffShm(ro);
     munmap(mem, sizeof(NovaRiffShm));
     shm_unlink(kTestShm);
-    std::printf("[PASS] 1. Contract 1 SHM (1311104 B), seqlocks & dynamic live DAW BPM override\n");
+    std::printf("[PASS] 1. Contract 1 SHM (1376640 B), seqlocks & dynamic live DAW BPM override\n");
   }
 
   // ---------------------------------------------------------------------------
@@ -1011,6 +1013,239 @@ int main() {
 
     std::printf("[PASS] 8. PrecisionTuner (Weak-Fundamental Low E2/E1 & Out-of-Tune): oct_jumps=%d, max_err=%.2f ct\n",
                 total_oct_jumps, max_abs_err_c);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 9. Native C++ Guitar & Electric Bass DI / Technique / Amp-Rig Auditor (<15ms)
+  // ---------------------------------------------------------------------------
+  {
+    const float bpm = 128.0f;
+    const size_t bar_frames = static_cast<size_t>(std::llround(4.0 * 60.0 / bpm * kSr)); // 90,000
+    const size_t n4 = bar_frames * 4;
+
+    // 9a. Clean Guitar DI take (4 bars, tight quarter-note riffs with clean silent rests)
+    std::vector<float> clean_gtr(n4, 0.0f);
+    for (int bar = 0; bar < 4; ++bar) {
+      for (int q = 0; q < 2; ++q) {
+        const size_t onset = static_cast<size_t>(bar) * bar_frames + static_cast<size_t>(q) * (bar_frames / 4);
+        const size_t note_len = bar_frames / 5; // Clean rest gap between notes!
+        const double f0 = (bar % 2 == 0) ? 110.0 : 146.832;
+        for (size_t i = 0; i < note_len && onset + i < n4; ++i) {
+          const double t = static_cast<double>(i) / kSr;
+          const double att = 1.0 - std::exp(-t / 0.0005);
+          const double dec = std::exp(-t / 0.14);
+          double s = 0.28 * std::sin(kTwoPi * f0 * t) +
+                     0.18 * std::sin(kTwoPi * 2.0 * f0 * t) +
+                     0.10 * std::sin(kTwoPi * 3.0 * f0 * t) +
+                     0.05 * std::sin(kTwoPi * 3200.0 * t) * std::exp(-t / 0.015);
+          // Crisp pick transient in 2.5-4.5 kHz
+          s += 0.18 * std::exp(-t / 0.0025) * (std::sin(kTwoPi * 2800.0 * t) + 0.7 * std::sin(kTwoPi * 4100.0 * t));
+          clean_gtr[onset + i] = static_cast<float>(0.65 * att * dec * s);
+        }
+      }
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const RiffTakeAudit clean_audit = analyze_riff_take(clean_gtr.data(), clean_gtr.size(), 48000, false, bpm, 0.0, 4);
+    const double clean_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    TEST_ASSERT(clean_audit.tech.valid, "Clean guitar audit invalid");
+    TEST_ASSERT(clean_audit.di.di_flag == "OK" && !clean_audit.di.clipped && !clean_audit.di.dull_di_flag,
+                "Clean guitar DI false positive: flag=%s score=%.1f",
+                clean_audit.di.di_flag.c_str(), clean_audit.di.di_score);
+    TEST_ASSERT(clean_audit.di.di_score >= 90.0f && clean_audit.tech.technique_score >= 82.0f,
+                "Clean guitar scores too low: di=%.1f tech=%.1f",
+                clean_audit.di.di_score, clean_audit.tech.technique_score);
+    TEST_ASSERT(clean_audit.bar_audits.size() == 4u && clean_audit.bar_audits[0].verdict == "KEEP",
+                "Clean guitar bar 0 verdict=%s", clean_audit.bar_audits[0].verdict.c_str());
+    TEST_ASSERT(clean_audit.tech.best_amp_rig.rfind("guitar_", 0) == 0, "Expected guitar_* amp rig");
+    TEST_ASSERT(clean_ms < 15.0, "4-bar guitar audit took %.2f ms >= 15 ms", clean_ms);
+
+    // 9b. Clipped DI detection
+    std::vector<float> clip_gtr = clean_gtr;
+    for (float& s : clip_gtr) s = std::clamp(s * 6.0f, -1.0f, 1.0f);
+    const RiffTakeAudit clip_audit = analyze_riff_take(clip_gtr.data(), clip_gtr.size(), 48000, false, bpm, 0.0, 4);
+    TEST_ASSERT(clip_audit.di.clipped && clip_audit.di.di_flag == "CLIPPED", "Failed to flag clipped DI");
+    TEST_ASSERT(clip_audit.bar_audits[0].verdict == "REDO_PUNCH_IN", "Clipped bar must be REDO_PUNCH_IN");
+
+    // 9c. Dull DI (LINE instead of Hi-Z INST — zero 2.5-6 kHz harmonics)
+    std::vector<float> dull_gtr(n4, 0.0f);
+    for (size_t i = 0; i < n4; ++i) {
+      const double t = static_cast<double>(i) / kSr;
+      dull_gtr[i] = static_cast<float>(0.28 * std::sin(kTwoPi * 220.0 * t) + 0.12 * std::sin(kTwoPi * 440.0 * t));
+    }
+    const RiffTakeAudit dull_audit = analyze_riff_take(dull_gtr.data(), dull_gtr.size(), 48000, false, bpm, 0.0, 4);
+    TEST_ASSERT(dull_audit.di.dull_di_flag && dull_audit.di.di_flag == "DULL_DI_CHECK_INST",
+                "Failed to flag dull DI (got %s)", dull_audit.di.di_flag.c_str());
+
+    // 9d. 60 Hz mains hum in quiet rests
+    std::vector<float> hum_gtr = clean_gtr;
+    for (size_t i = 0; i < hum_gtr.size(); ++i) {
+      const double t = static_cast<double>(i) / kSr;
+      hum_gtr[i] += static_cast<float>(0.025 * std::sin(kTwoPi * 60.0 * t)); // ~ -35 dBFS hum
+    }
+    const RiffTakeAudit hum_audit = analyze_riff_take(hum_gtr.data(), hum_gtr.size(), 48000, false, bpm, 0.0, 4);
+    TEST_ASSERT(hum_audit.di.hum_60hz_db > -45.0f && hum_audit.di.di_flag == "HUM_60HZ",
+                "Failed to flag 60 Hz hum (hum=%.1f dB, flag=%s)",
+                hum_audit.di.hum_60hz_db, hum_audit.di.di_flag.c_str());
+
+    // 9e. Fretting sharp (+22 cents grip bias)
+    std::vector<float> sharp_gtr(n4, 0.0f);
+    const double f_sharp = 220.0 * std::pow(2.0, 22.0 / 1200.0); // A3 +22c sharp
+    for (size_t i = 0; i < n4; ++i) {
+      const double t = static_cast<double>(i) / kSr;
+      sharp_gtr[i] = static_cast<float>(0.25 * std::sin(kTwoPi * f_sharp * t) +
+                                        0.12 * std::sin(kTwoPi * 2.0 * f_sharp * t) +
+                                        0.04 * std::sin(kTwoPi * 3200.0 * t) * std::exp(-std::fmod(t, 0.5) / 0.02));
+    }
+    const RiffTakeAudit sharp_audit = analyze_riff_take(sharp_gtr.data(), sharp_gtr.size(), 48000, false, bpm, 0.0, 4);
+    TEST_ASSERT(sharp_audit.tech.intonation_cents_bias > 16.0f && sharp_audit.tech.intonation_cents_bias < 28.0f,
+                "Sharp fretting bias mismatch: %.1f ct", sharp_audit.tech.intonation_cents_bias);
+
+    // 9f. Electric Bass (16 bars @ 48 kHz speed + bass metrics + JSON round-trip)
+    const size_t n16 = bar_frames * 16;
+    std::vector<float> bass16(n16, 0.0f);
+    for (int bar = 0; bar < 16; ++bar) {
+      // Alternate loud E1 (41.2 Hz) and quieter G2 (98.0 Hz) to test bass_sub_evenness_db
+      const double f0 = (bar % 2 == 0) ? 41.2034 : 97.9989;
+      const double amp = (bar % 2 == 0) ? 0.36 : 0.14;
+      const size_t base = static_cast<size_t>(bar) * bar_frames;
+      for (size_t i = 0; i < bar_frames / 2; ++i) {
+        const double t = static_cast<double>(i) / kSr;
+        bass16[base + i] = static_cast<float>(amp * (0.7 * std::sin(kTwoPi * f0 * t) +
+                                                     0.4 * std::sin(kTwoPi * 2.0 * f0 * t) +
+                                                     0.18 * std::sin(kTwoPi * 1100.0 * t) * std::exp(-t / 0.04)));
+      }
+    }
+    const auto tb0 = std::chrono::steady_clock::now();
+    const RiffTakeAudit bass_audit = analyze_riff_take(bass16.data(), bass16.size(), 48000, true, bpm, 16.0, 16);
+    const double bass16_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+    TEST_ASSERT(bass_audit.tech.valid && bass_audit.tech.is_bass, "Bass 16-bar audit invalid");
+    TEST_ASSERT(bass_audit.bar_audits.size() == 16u, "Expected 16 bar audits");
+    TEST_ASSERT(bass_audit.tech.best_amp_rig.rfind("bass_", 0) == 0, "Expected bass_* amp rig");
+    TEST_ASSERT(bass_audit.tech.bass_sub_evenness_db > 5.0f, "Expected uneven sub spread, got %.1f dB",
+                bass_audit.tech.bass_sub_evenness_db);
+    TEST_ASSERT(bass16_ms < 15.0, "16-bar 48kHz bass audit took %.2f ms >= 15 ms!", bass16_ms);
+
+    // JSON serialize + parse round-trip (exact 9 keys + wrapper object support)
+    const std::string json_arr = serialize_riff_audits_json(clean_audit.bar_audits);
+    TEST_ASSERT(json_arr.find("\"bar_index\":0") != std::string::npos &&
+                    json_arr.find("\"verdict\":\"KEEP\"") != std::string::npos &&
+                    json_arr.find("\"amp_rig_hint\":\"guitar_") != std::string::npos &&
+                    json_arr.find("\"di_flag\":\"OK\"") != std::string::npos,
+                "Serialized audit JSON missing required schema keys: %s", json_arr.c_str());
+    std::vector<RiffBarAudit> parsed;
+    TEST_ASSERT(parse_riff_audits_json(json_arr, parsed) && parsed.size() == 4u,
+                "parse_riff_audits_json array failed");
+    TEST_ASSERT(parsed[2].bar_index == 2 && parsed[2].verdict == clean_audit.bar_audits[2].verdict &&
+                    parsed[2].short_cue == clean_audit.bar_audits[2].short_cue,
+                "Parsed bar audit field mismatch");
+    std::vector<RiffBarAudit> parsed_wrap;
+    TEST_ASSERT(parse_riff_audits_json(std::string("{\"overlays\":") + json_arr + "}", parsed_wrap) &&
+                    parsed_wrap.size() == 4u,
+                "parse_riff_audits_json overlays wrapper failed");
+
+    // Lock-free analyze_live_di_frame strict 0-heap-alloc verification (note + quiet rest window)!
+    LiveDiState lds{};
+    reset_live_di_state(lds, kSr);
+    LiveDiFrameMetrics ldm{};
+    g_heap_alloc_count = 0;
+    g_count_heap_allocs = true;
+    for (size_t pos = 0; pos + 256 <= hum_gtr.size() && pos < 36864; pos += 256) {
+      ldm = analyze_live_di_frame(hum_gtr.data() + pos, 256, 48000, lds);
+    }
+    g_count_heap_allocs = false;
+    TEST_ASSERT(g_heap_alloc_count == 0u, "analyze_live_di_frame allocated %zu times!", g_heap_alloc_count);
+    TEST_ASSERT(ldm.peak_hold_dbfs > -16.0f && ldm.hum_60hz_db > -45.0f,
+                "Live DI metrics mismatch: peak=%.1f hum=%.1f", ldm.peak_hold_dbfs, ldm.hum_60hz_db);
+
+    std::printf("[PASS] 9. Native C++ RiffAuditor (4-bar=%.2f ms, 16-bar=%.2f ms < 15 ms, 0 live allocs, JSON parity)\n",
+                clean_ms, bass16_ms);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 10. Smart LoopComper: Auto-Audit on Wrap, Star (+0.08), Trash Skip & External Merge
+  // ---------------------------------------------------------------------------
+  {
+    LoopComper smart_comper;
+    LoopCompConfig scfg{};
+    scfg.sample_rate = kSr;
+    scfg.bpm = 128.0;
+    scfg.ppq_loop_start = 0.0;
+    scfg.ppq_loop_end = 16.0;
+    scfg.beats_per_bar = 4;
+    scfg.is_bass = false;
+    smart_comper.configureLoop(scfg);
+
+    const int64_t exact_frames = smart_comper.exactLoopFrames();
+    const double beats_per_sample = 128.0 / (60.0 * kSr);
+    std::vector<float> pass_clean(static_cast<size_t>(exact_frames), 0.0f);
+    std::vector<float> pass_sharp(static_cast<size_t>(exact_frames), 0.0f);
+    for (size_t i = 0; i < pass_clean.size(); ++i) {
+      const double t = static_cast<double>(i) / kSr;
+      const double f_ok = 220.0;
+      const double f_bad = 220.0 * std::pow(2.0, 26.0 / 1200.0); // +26c sharp grip!
+      pass_clean[i] = static_cast<float>(0.32 * std::sin(kTwoPi * f_ok * t) + 0.14 * std::sin(kTwoPi * 2.0 * f_ok * t));
+      pass_sharp[i] = static_cast<float>(0.32 * std::sin(kTwoPi * f_bad * t) + 0.14 * std::sin(kTwoPi * 2.0 * f_bad * t));
+    }
+
+    // Stream Pass 0 through captureBlock and wrap into Pass 1 with STRICT ZERO RT heap allocs!
+    g_heap_alloc_count = 0;
+    g_count_heap_allocs = true;
+    for (size_t off = 0; off < pass_clean.size(); off += 256) {
+      const size_t cnt = std::min<size_t>(256, pass_clean.size() - off);
+      smart_comper.captureBlock(pass_clean.data() + off, cnt, static_cast<double>(off) * beats_per_sample, 128.0, true, true);
+    }
+    // Feed first block of Pass 1 (triggers loop wrap & off-RT audit queue for Pass 0!)
+    smart_comper.captureBlock(pass_sharp.data(), 256, 0.0, 128.0, true, true);
+    g_count_heap_allocs = false;
+    TEST_ASSERT(g_heap_alloc_count == 0u, "LoopComper wrap triggered %zu RT allocs!", g_heap_alloc_count);
+
+    smart_comper.wait_for_pending_audits();
+    TEST_ASSERT(smart_comper.has_take_audit(0), "Pass 0 did not auto-audit on loop wrap!");
+    TEST_ASSERT(smart_comper.get_take_audit(0).bar_audits.size() == 4u, "Pass 0 audit bar count != 4");
+
+    // Write Pass 1 (sharp fretting) & Pass 2 (clean) and finalize audits
+    smart_comper.writePassSamples(1, 0, pass_sharp.data(), pass_sharp.size());
+    smart_comper.writePassSamples(2, 0, pass_clean.data(), pass_clean.size());
+    smart_comper.finalize_pass_audit(1);
+    smart_comper.finalize_pass_audit(2);
+
+    // Give Pass 0 & Pass 1 identical pitch/pocket scores: Pass 0 (clean) must beat Pass 1 (+26c sharp!)
+    for (size_t b = 0; b < 4; ++b) {
+      smart_comper.setBarPerformanceScore(0, b, 0.92f, 0.92f);
+      smart_comper.setBarPerformanceScore(1, b, 0.92f, 0.92f);
+      smart_comper.setBarPerformanceScore(2, b, 0.88f, 0.88f); // Slightly lower than Pass 0
+    }
+    auto w1 = smart_comper.selectWinningPasses();
+    TEST_ASSERT(w1[0] == 0u, "Clean Pass 0 should beat +26c sharp Pass 1 (got %u)", w1[0]);
+
+    // Star Pass 2 (+0.08 boost -> 0.88 + 0.08 = 0.96 > Pass 0's 0.92!) -> Pass 2 must win!
+    smart_comper.set_take_starred(2, true);
+    auto w2 = smart_comper.selectWinningPasses();
+    TEST_ASSERT(w2[0] == 2u, "Starred Pass 2 (+0.08 boost) should beat unstarred Pass 0 (got %u)", w2[0]);
+
+    // Trash Pass 2 -> must skip Pass 2 and revert to Pass 0!
+    smart_comper.set_take_trashed(2, true);
+    auto w3 = smart_comper.selectWinningPasses();
+    TEST_ASSERT(w3[0] == 0u, "Trashed Pass 2 must be skipped (got %u)", w3[0]);
+
+    // External overlay merge (bin/nova-audit-riff --push-overlay)
+    RiffBarAudit ext{};
+    ext.bar_index = 1;
+    ext.start_beat = 4.0;
+    ext.end_beat = 8.0;
+    ext.verdict = "TIGHTEN";
+    ext.technique_score = 72.0f;
+    ext.di_score = 95.0f;
+    ext.short_cue = "External coach: tighten Bar 2 palm mute";
+    ext.amp_rig_hint = "guitar_cheerleader_punk";
+    ext.di_flag = "OK";
+    smart_comper.apply_external_audits({ext});
+    const auto merged = smart_comper.get_effective_bar_audits();
+    TEST_ASSERT(merged.size() == 4u && merged[1].short_cue == ext.short_cue && merged[1].verdict == "TIGHTEN",
+                "External audit merge failed on Bar 1");
+
+    std::printf("[PASS] 10. Smart LoopComper (0 RT alloc wrap auto-audit, +0.08 star, trash skip, sharp penalty, ext merge)\n");
   }
 
   std::printf("=== ALL NOVA RIFF DSP TESTS PASSED ===\n");

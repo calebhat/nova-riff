@@ -1,5 +1,5 @@
 # MIT License
-# Copyright (c) 2026 Caleb Hattingh
+# Copyright (c) 2026 calebhat
 #
 # CMake module defining the standalone NOVARiff.clap plugin target
 # and its self-contained test_clap_plugin verification target.
@@ -23,9 +23,13 @@ find_package(Threads REQUIRED)
 
 add_library(nova_riff_clap MODULE
   "${NOVA_RIFF_CLAP_ROOT}/src/plugin/clap_entry.cpp"
+  "${NOVA_RIFF_CLAP_ROOT}/src/dsp/riff_auditor.cpp"
 )
 
 target_compile_features(nova_riff_clap PRIVATE cxx_std_20)
+target_compile_options(nova_riff_clap PRIVATE
+  $<$<CXX_COMPILER_ID:GNU,Clang>:-O3 -Wall -Wextra>
+)
 target_include_directories(nova_riff_clap PRIVATE
   "${NOVA_RIFF_CLAP_ROOT}/include"
   "${NOVA_RIFF_CLAP_INCLUDE_DIR}"
@@ -53,6 +57,9 @@ add_executable(test_clap_plugin
 
 add_dependencies(test_clap_plugin nova_riff_clap)
 target_compile_features(test_clap_plugin PRIVATE cxx_std_20)
+target_compile_options(test_clap_plugin PRIVATE
+  $<$<CXX_COMPILER_ID:GNU,Clang>:-O3 -Wall -Wextra>
+)
 target_include_directories(test_clap_plugin PRIVATE
   "${NOVA_RIFF_CLAP_ROOT}/include"
   "${NOVA_RIFF_CLAP_INCLUDE_DIR}"

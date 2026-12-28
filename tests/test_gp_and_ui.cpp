@@ -1,3 +1,4 @@
+#include "nova_riff_audit.h"
 #include "nova_riff_chart.h"
 #include "nova_riff_comper.h"
 #include "nova_riff_dsp.h"
@@ -500,7 +501,7 @@ color6 = "#06b6d4"
 // 4. Dynamic DAW BPM Override + VST3/CLAP AF_UNIX Save-Back + Mock Bitwig RPC
 // ============================================================================
 void testDynamicBpmAndIpcSync() {
-    static_assert(sizeof(NovaRiffShm) == 1311104, "Contract 1 SHM size == 1311104");
+    static_assert(sizeof(NovaRiffShm) == 1376640, "Contract 1+audit SHM size == 1376640");
 
     // A) Dynamic DAW BPM override rule (#1346): live NovaRiffShm::bpm overrides static chart.bpm
     std::string shm_name = "/nova-riff-ui-test-" + std::to_string(getpid());
@@ -690,6 +691,189 @@ void testDynamicBpmAndIpcSync() {
     std::printf("[PASS] 4. Dynamic DAW BPM override + AF_UNIX VST3 save-back + Benchmark RPC guard\n");
 }
 
+// ============================================================================
+// 5. Stage 2 Coaching Overlays: DI Rig Coach Pill, Highway Redo Brackets,
+//    Incoming Punch-In Banner, Loop Comper Overlay & SHM Audit Live Sync
+// ============================================================================
+void testCoachingOverlaysAndComperUi() {
+    OmarchyTheme theme = OmarchyTheme::loadDefaultOrUser();
+    RiffChart gtr_chart = makeShowcaseGuitarChart();
+    RiffChart bass_chart = makeShowcaseBassChart();
+    HighwayRenderer renderer;
+
+    // Verify friendlyAmpRigName across all 8 guitar + bass rigs
+    check(HighwayRenderer::friendlyAmpRigName("guitar_cheerleader_punk") == "Cheerleader Punk", "rig name 1");
+    check(HighwayRenderer::friendlyAmpRigName("guitar_crash_rock") == "Crash Rock", "rig name 2");
+    check(HighwayRenderer::friendlyAmpRigName("guitar_clean_indie_sparkle") == "Indie Sparkle", "rig name 3");
+    check(HighwayRenderer::friendlyAmpRigName("guitar_ambient_shimmer") == "Ambient Shimmer", "rig name 4");
+    check(HighwayRenderer::friendlyAmpRigName("bass_pop_punk_pick") == "Pop-Punk Pick", "rig name 5");
+    check(HighwayRenderer::friendlyAmpRigName("bass_warm_finger_pocket") == "Warm Finger", "rig name 6");
+    check(HighwayRenderer::friendlyAmpRigName("bass_gritty_ampeg_drive") == "Ampeg Drive", "rig name 7");
+    check(HighwayRenderer::friendlyAmpRigName("bass_sub_blend") == "Sub Blend", "rig name 8");
+
+    // Verify all canonical 1440x900 coaching & comper hitboxes are strictly inside bounds & non-overlapping
+    auto inBounds = [](const HighwayRenderer::UiRect& r) {
+        return r.x >= 0.0f && r.y >= 0.0f && r.w > 0.0f && r.h > 0.0f &&
+               (r.x + r.w) <= 1440.0f && (r.y + r.h) <= 900.0f;
+    };
+    check(inBounds(HighwayRenderer::CoachHitboxes::kDiRigPill), "kDiRigPill bounds");
+    check(inBounds(HighwayRenderer::CoachHitboxes::kDiResetBtn), "kDiResetBtn bounds");
+    check(inBounds(HighwayRenderer::CoachHitboxes::kDiMeterBar), "kDiMeterBar bounds");
+    check(inBounds(HighwayRenderer::CoachHitboxes::kComperToggleBtn), "kComperToggleBtn bounds");
+    check(inBounds(HighwayRenderer::CoachHitboxes::kQuickPunchInBtn), "kQuickPunchInBtn bounds");
+    check(inBounds(HighwayRenderer::CoachHitboxes::kComperCloseBtn), "kComperCloseBtn bounds");
+    check(inBounds(HighwayRenderer::CoachHitboxes::kComperPunchInBtn), "kComperPunchInBtn bounds");
+    for (int i = 0; i < 4; ++i) {
+        check(inBounds(HighwayRenderer::zoneBBarTileRect(i, 4)), "zoneBBarTileRect bounds");
+        check(inBounds(HighwayRenderer::comperStarBtnRect(i)), "comperStarBtnRect bounds");
+        check(inBounds(HighwayRenderer::comperTrashBtnRect(i)), "comperTrashBtnRect bounds");
+        check(inBounds(HighwayRenderer::comperCellRect(0, i, 4)), "comperCellRect bounds");
+    }
+
+    auto diffPixelsInRect = [](const std::vector<uint8_t>& a,
+                               const std::vector<uint8_t>& b,
+                               const HighwayRenderer::UiRect& r) -> size_t {
+        size_t diff = 0;
+        int x0 = std::max(0, static_cast<int>(r.x));
+        int y0 = std::max(0, static_cast<int>(r.y));
+        int x1 = std::min(1440, static_cast<int>(r.x + r.w));
+        int y1 = std::min(900, static_cast<int>(r.y + r.h));
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                size_t idx = (static_cast<size_t>(y) * 1440u + static_cast<size_t>(x)) * 4u;
+                if (std::abs(int(a[idx]) - int(b[idx])) +
+                        std::abs(int(a[idx + 1]) - int(b[idx + 1])) +
+                        std::abs(int(a[idx + 2]) - int(b[idx + 2])) > 12) {
+                    ++diff;
+                }
+            }
+        }
+        return diff;
+    };
+
+    // 1. Clean vs Clipped+Dull+Hum DI Rig Coach Pill visual diff
+    HighwayHudState clean_st;
+    clean_st.current_beat = 38.0;
+    clean_st.loop_start_beat = 32.0;
+    clean_st.loop_end_beat = 48.0;
+    clean_st.input_peak_dbfs = -10.5;
+    clean_st.di_peak_hold_dbfs = -9.8;
+    clean_st.di_clipped_count = 0;
+    clean_st.di_dull_flag = false;
+    clean_st.di_hum_flag = false;
+    clean_st.has_take_summary = true;
+    clean_st.latest_tech_score = 92.0f;
+    clean_st.latest_di_score = 97.0f;
+    clean_st.latest_amp_rig = "guitar_cheerleader_punk";
+
+    std::vector<uint8_t> rgba_clean;
+    renderer.renderToRgbaBuffer(1440, 900, gtr_chart, clean_st, theme, rgba_clean);
+
+    HighwayHudState alert_st = clean_st;
+    alert_st.input_peak_dbfs = -0.1;
+    alert_st.di_peak_hold_dbfs = -0.1;
+    alert_st.di_clipped_count = 14;
+    alert_st.di_dull_flag = true;
+    alert_st.di_hum_flag = true;
+    alert_st.bar_audits = {
+        RiffBarAudit{0, 32.0, 36.0, "KEEP", 94.0f, 98.0f, "Tight palm mute", "guitar_cheerleader_punk", "OK"},
+        RiffBarAudit{1, 36.0, 40.0, "TIGHTEN", 74.0f, 92.0f, "Pulling +18c sharp - lighten grip", "guitar_cheerleader_punk", "OK"},
+        RiffBarAudit{2, 40.0, 44.0, "REDO_PUNCH_IN", 48.0f, 52.0f, "Mute open E string in rest", "guitar_cheerleader_punk", "CLIPPED"},
+        RiffBarAudit{3, 44.0, 48.0, "KEEP", 91.0f, 96.0f, "Clean pocket", "guitar_cheerleader_punk", "OK"},
+    };
+
+    std::vector<uint8_t> rgba_alert;
+    renderer.renderToRgbaBuffer(1440, 900, gtr_chart, alert_st, theme, rgba_alert);
+
+    check(diffPixelsInRect(rgba_clean, rgba_alert, HighwayRenderer::CoachHitboxes::kDiRigPill) > 1200u,
+          "DI Rig Coach Pill must visually reflect clip/dull/hum state");
+    check(diffPixelsInRect(rgba_clean, rgba_alert, HighwayRenderer::UiRect{292.0f, 150.0f, 856.0f, 52.0f}) > 4000u,
+          "Upper-highway incoming punch-in & technique coaching banner must render when approaching/in flagged bar");
+    check(diffPixelsInRect(rgba_clean, rgba_alert, HighwayRenderer::zoneBBarTileRect(2, 4)) > 400u,
+          "Zone B bar tile must render REDO verdict badge");
+
+    // 2. Perf check WITH full coaching overlays active (must stay well under 10 ms/frame!)
+    {
+        constexpr int kFrames = 12;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int f = 0; f < kFrames; ++f) {
+            alert_st.current_beat = 38.0 + 0.25 * f;
+            renderer.renderToRgbaBuffer(1440, 900, gtr_chart, alert_st, theme, rgba_alert);
+        }
+        double avg_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
+                        static_cast<double>(kFrames);
+        std::printf("  1440x900 Highway + Coaching Overlays Frame Time: %.2f ms/frame (%.0f FPS headroom)\n",
+                    avg_ms, 1000.0 / std::max(0.01, avg_ms));
+        check(avg_ms < 10.0, "Highway + coaching overlays must stay under 10 ms/frame");
+    }
+
+    // 3. Multi-Pass Loop Comper Overlay render (star/trash/winners + inspector + Punch-In Redo button)
+    HighwayHudState comp_st = alert_st;
+    comp_st.show_comper_overlay = true;
+    comp_st.selected_comp_pass = 0;
+    comp_st.selected_comp_bar = 2;
+    comp_st.comp_winning_pass = {{0, 1, 1, 0}};
+    comp_st.comp_passes = {
+        CompPassSummary{0, true, true, false, true, 88.0f, 94.0f, "guitar_cheerleader_punk", "TIGHT_CHUG", alert_st.bar_audits},
+        CompPassSummary{1, true, false, false, true, 92.0f, 96.0f, "guitar_cheerleader_punk", "CLEAN_POCKET", alert_st.bar_audits},
+        CompPassSummary{2, true, false, true, true, 61.0f, 54.0f, "guitar_crash_rock", "CLIPPED_DI", alert_st.bar_audits},
+    };
+    std::vector<uint8_t> rgba_comp;
+    renderer.renderToRgbaBuffer(1440, 900, bass_chart, comp_st, theme, rgba_comp);
+    check(diffPixelsInRect(rgba_alert, rgba_comp, HighwayRenderer::UiRect{280.0f, 152.0f, 880.0f, 682.0f}) > 50000u,
+          "Loop Comper interactive modal overlay must render cleanly");
+    check(diffPixelsInRect(rgba_alert, rgba_comp, HighwayRenderer::CoachHitboxes::kComperPunchInBtn) > 2000u,
+          "Loop Comper 1-click PUNCH-IN REDO button must render visibly");
+
+    // 4. End-to-end SHM audit_generation -> readAuditJson -> parse -> LoopComper::apply_external_audits
+    std::string shm_name = "/nova-riff-audit-ui-test-" + std::to_string(getpid());
+    shm_unlink(shm_name.c_str());
+    int sfd = shm_open(shm_name.c_str(), O_CREAT | O_RDWR, 0600);
+    check(sfd >= 0 && ftruncate(sfd, sizeof(NovaRiffShm)) == 0, "audit SHM setup");
+    void* mem = mmap(nullptr, sizeof(NovaRiffShm), PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    close(sfd);
+    check(mem != MAP_FAILED, "audit SHM mmap");
+    auto* shm = static_cast<NovaRiffShm*>(mem);
+    std::memset(static_cast<void*>(shm), 0, sizeof(NovaRiffShm));
+    shm->magic.store(kNovaRiffMagic, std::memory_order_release);
+    shm->version.store(kNovaRiffVersion, std::memory_order_release);
+    shm->flags.store(kFlagTapActive | kFlagHasAudits, std::memory_order_release);
+    std::string ajson = serialize_riff_audits_json(alert_st.bar_audits);
+    std::memcpy(shm->audit_json, ajson.data(), ajson.size());
+    shm->audit_len.store(static_cast<uint32_t>(ajson.size()), std::memory_order_release);
+    shm->audit_generation.store(7u, std::memory_order_release);
+    shm->audit_seq.store(2u, std::memory_order_release);
+
+    const NovaRiffShm* ro = openRiffShmReadOnly(shm_name.c_str());
+    check(ro != nullptr, "openRiffShmReadOnly audit SHM");
+    std::string read_json;
+    uint64_t rgen = 0;
+    check(readAuditJson(ro, read_json, &rgen) && rgen == 7u && read_json == ajson,
+          "SHM readAuditJson live sync parity");
+    std::vector<RiffBarAudit> parsed;
+    check(parse_riff_audits_json(read_json, parsed) && parsed.size() == 4u &&
+              parsed[2].verdict == "REDO_PUNCH_IN",
+          "parse_riff_audits_json from SHM");
+
+    LoopComper comper;
+    LoopCompConfig cfg{};
+    cfg.ppq_loop_start = 32.0;
+    cfg.ppq_loop_end = 48.0;
+    cfg.is_bass = true;
+    comper.configureLoop(cfg);
+    comper.apply_external_audits(parsed);
+    const auto eff = comper.get_effective_bar_audits();
+    check(eff.size() == 4u && eff[2].verdict == "REDO_PUNCH_IN" &&
+              eff[2].short_cue == "Mute open E string in rest",
+          "LoopComper external audit live merge");
+
+    closeRiffShm(ro);
+    munmap(mem, sizeof(NovaRiffShm));
+    shm_unlink(shm_name.c_str());
+
+    std::printf("[PASS] 5. Stage 2 Coaching Overlays (DI Rig Pill, Highway Redo Banner, Comper Modal & SHM Audit Sync)\n");
+}
+
 } // namespace
 
 int main() {
@@ -697,6 +881,7 @@ int main() {
     testGp5BinaryImport();
     testThemeAndOffscreenPngRenderer();
     testDynamicBpmAndIpcSync();
+    testCoachingOverlaysAndComperUi();
     std::printf("ALL TEST_GP_AND_UI CHECKS PASSED\n");
     return 0;
 }

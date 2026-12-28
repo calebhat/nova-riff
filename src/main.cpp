@@ -1,3 +1,4 @@
+#include "nova_riff_audit.h"
 #include "nova_riff_chart.h"
 #include "nova_riff_comper.h"
 #include "nova_riff_dsp.h"
@@ -7,6 +8,10 @@
 #include "nova_riff_stretcher.h"
 
 #include <SDL3/SDL.h>
+
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
 
 #include <algorithm>
 #include <array>
@@ -39,6 +44,24 @@ constexpr const char* kPidFilePath = "/tmp/nova-riff-app.pid";
 
 bool isCloseButtonCanonical(float cx, float cy) noexcept {
     return (cx >= 1366.0f && cx <= 1416.0f && cy >= 16.0f && cy <= 60.0f);
+}
+
+void sendResetDiPeakToClapSocket(const std::string& sock_path) noexcept {
+    if (sock_path.empty() || sock_path.size() >= sizeof(sockaddr_un::sun_path)) return;
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    struct timeval tv{};
+    tv.tv_usec = 200000;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
+        static constexpr char kCmd[] = "{\"cmd\":\"reset_di_peak\"}\n";
+        (void)::send(fd, kCmd, sizeof(kCmd) - 1, MSG_NOSIGNAL);
+    }
+    ::close(fd);
 }
 
 SDL_HitTestResult SDLCALL novaRiffHitTest(SDL_Window* win, const SDL_Point* pt, void* /*data*/) {
@@ -248,6 +271,7 @@ int runHeadlessSim(const RiffChart& base_chart, const CliOptions& opts) {
     cfg.ppq_loop_start = loop_start;
     cfg.ppq_loop_end = loop_end;
     cfg.beats_per_bar = static_cast<uint32_t>(bpb);
+    cfg.is_bass = (base_chart.instrument == "bass" || base_chart.strings == 4);
     comper.configureLoop(cfg);
     comper.setLiveBpm(eff_bpm);
 
@@ -398,6 +422,16 @@ HighwayHudState makeShowcasePreviewState(const RiffChart& chart) {
     st.active_bend_cents = (chart.instrument == "bass") ? 0.0 : 194.0;
     st.target_bend_cents = (chart.instrument == "bass") ? 0 : 200;
     st.input_peak_dbfs = -10.8;
+    st.di_peak_hold_dbfs = -10.2;
+    st.di_hum_db = -74.0;
+    st.di_clipped_count = 0;
+    st.di_dull_flag = false;
+    st.di_hum_flag = false;
+    st.has_take_summary = true;
+    st.latest_tech_score = (chart.instrument == "bass") ? 91.0f : 89.0f;
+    st.latest_di_score = 96.0f;
+    st.latest_amp_rig = (chart.instrument == "bass") ? "bass_pop_punk_pick" : "guitar_cheerleader_punk";
+    st.latest_tech_tag = "CLEAN_POCKET";
     st.mean_pocket_ms = -2.1;
     st.in_pocket_pct = 94.0;
     st.fps_estimate = 165.0;
@@ -452,8 +486,10 @@ int main(int argc, char** argv) {
         explicit_chart_loaded = true;
     }
 
-    // Zero-arg .bwproject VST3/CLAP chart auto-hydration on startup (when no --chart/--gp given)
+    // Zero-arg .bwproject VST3/CLAP chart + audit auto-hydration on startup
     uint64_t last_seen_chart_seq = 0;
+    uint64_t last_seen_audit_gen = 0;
+    std::vector<RiffBarAudit> boot_external_audits;
     std::string last_pushed_chart_json;
     std::string active_ipc_sock;
     std::string active_track_name = (opts.instrument_override == "bass") ? "Live Bass" : "Live Guitar";
@@ -469,6 +505,12 @@ int main(int argc, char** argv) {
                     last_seen_chart_seq = cseq;
                     explicit_chart_loaded = true;
                 }
+            }
+            std::string boot_aud_json;
+            uint64_t agen = 0;
+            if (readAuditJson(boot_shm, boot_aud_json, &agen)) {
+                last_seen_audit_gen = agen;
+                parse_riff_audits_json(boot_aud_json, boot_external_audits);
             }
             closeRiffShm(boot_shm);
         }
@@ -584,6 +626,10 @@ int main(int argc, char** argv) {
 
     LoopComper comper;
     comper.init(48000.0);
+    std::array<bool, kMaxCompPasses> announced_pass_audit{};
+    LiveDiState local_di_state{};
+    reset_live_di_state(local_di_state, 48000.0);
+
     auto reconfigureComper = [&](double loop_s, double loop_e, double bpm) {
         LoopCompConfig lcfg;
         lcfg.sample_rate = 48000.0;
@@ -591,7 +637,9 @@ int main(int argc, char** argv) {
         lcfg.ppq_loop_start = loop_s;
         lcfg.ppq_loop_end = std::max(loop_s + static_cast<double>(chart.beats_per_bar), loop_e);
         lcfg.beats_per_bar = static_cast<uint32_t>(std::max(1, chart.beats_per_bar));
+        lcfg.is_bass = (chart.instrument == "bass" || chart.strings == 4);
         comper.configureLoop(lcfg);
+        announced_pass_audit.fill(false);
     };
 
     StemStretcher stretcher;
@@ -617,9 +665,92 @@ int main(int argc, char** argv) {
     HighwayRenderer::updateSmoothFretCamera(chart, hud, 0.0, true);
     reconfigureComper(hud.loop_start_beat, hud.loop_end_beat, hud.live_bpm);
 
-    auto showToast = [&](std::string msg) {
+    auto showToast = [&](std::string msg, double dur_sec = 2.4) {
         hud.status_toast = std::move(msg);
-        hud.status_toast_until_sec = hud.wall_time_sec + 2.4;
+        hud.status_toast_until_sec = hud.wall_time_sec + dur_sec;
+    };
+
+    auto refreshComperHudState = [&]() {
+        hud.bar_audits = comper.get_effective_bar_audits();
+        std::array<float, kMaxCompBars> bar_scores{};
+        hud.comp_winning_pass = comper.selectWinningPasses(&bar_scores);
+        const uint32_t nb = std::max<uint32_t>(1u, comper.numBars());
+        double score_sum = 0.0;
+        for (uint32_t b = 0; b < nb && b < kMaxCompBars; ++b) {
+            score_sum += static_cast<double>(bar_scores[b]);
+        }
+        if (comper.recordedPassCount() > 0u) {
+            hud.comp_score_pct = score_sum / static_cast<double>(nb);
+        }
+
+        hud.comp_passes.clear();
+        const uint32_t np = std::min<uint32_t>(comper.recordedPassCount(), static_cast<uint32_t>(kMaxCompPasses));
+        for (uint32_t p = 0; p < np; ++p) {
+            CompPassSummary ps{};
+            ps.pass_index = static_cast<int>(p);
+            ps.recorded = true;
+            ps.starred = comper.is_take_starred(static_cast<int>(p));
+            ps.trashed = comper.is_take_trashed(static_cast<int>(p));
+            ps.audit_ready = comper.has_take_audit(static_cast<int>(p));
+            if (ps.audit_ready) {
+                RiffTakeAudit ta = comper.get_take_audit(static_cast<int>(p));
+                ps.technique_score = ta.tech.technique_score;
+                ps.di_score = ta.di.di_score;
+                ps.best_amp_rig = ta.tech.best_amp_rig;
+                ps.tech_tag = ta.tech.tech_tag;
+                ps.bar_audits = std::move(ta.bar_audits);
+            }
+            hud.comp_passes.push_back(std::move(ps));
+        }
+
+        // Update summary badge from external audits if no local pass audit exists yet
+        if (!hud.has_take_summary && !hud.bar_audits.empty()) {
+            double ts = 0.0, ds = 0.0;
+            for (const auto& ba : hud.bar_audits) {
+                ts += static_cast<double>(ba.technique_score);
+                ds += static_cast<double>(ba.di_score);
+            }
+            hud.has_take_summary = true;
+            hud.latest_tech_score = static_cast<float>(ts / static_cast<double>(hud.bar_audits.size()));
+            hud.latest_di_score = static_cast<float>(ds / static_cast<double>(hud.bar_audits.size()));
+            hud.latest_amp_rig = hud.bar_audits.front().amp_rig_hint;
+        }
+    };
+
+    if (!boot_external_audits.empty()) {
+        comper.apply_external_audits(boot_external_audits);
+        refreshComperHudState();
+    }
+
+    auto triggerPunchInRedo = [&](const RiffBarAudit& target) {
+        const double bpb_d = static_cast<double>(std::max(1, chart.beats_per_bar));
+        const double bar_s = (target.end_beat > target.start_beat + 0.1)
+                                 ? target.start_beat
+                                 : (hud.loop_start_beat + static_cast<double>(std::max(0, target.bar_index)) * bpb_d);
+        const double bar_e = (target.end_beat > bar_s + 0.1) ? target.end_beat : (bar_s + bpb_d);
+        const double preroll_s = std::max(0.0, bar_s - bpb_d);
+        const double loop_len = std::max(bpb_d, bar_e - preroll_s);
+
+        hud.riff_repeater_on = true;
+        hud.is_looping = true;
+        hud.show_comper_overlay = false;
+        hud.loop_start_beat = preroll_s;
+        hud.loop_end_beat = bar_e;
+        hud.current_beat = preroll_s;
+        hud.pinned_redo_bar = target.bar_index;
+        hud.pinned_redo_start_beat = bar_s;
+        hud.pinned_redo_end_beat = bar_e;
+        hud.pinned_redo_cue = target.short_cue.empty() ? "Clean attack & muting" : target.short_cue;
+        reconfigureComper(hud.loop_start_beat, hud.loop_end_beat, hud.live_bpm);
+        for (auto& cev : chart.events) cev.judged = false;
+        refreshComperHudState();
+
+        std::thread([&bitwig_rpc, preroll_s, loop_len]() {
+            bitwig_rpc.setLoopAndPosition(preroll_s, loop_len, true, nullptr);
+        }).detach();
+
+        int b_disp = chart.beatToBarNumber(bar_s);
+        showToast("PUNCH-IN REDO B" + std::to_string(b_disp) + ": " + hud.pinned_redo_cue, 4.0);
     };
 
     // Async background VST3/CLAP chart persistence helper (never stalls 120+ fps UI)
@@ -728,10 +859,33 @@ int main(int argc, char** argv) {
                             dsp.setInstrumentMode(chart.instrument == "bass" ? InstrumentMode::Bass
                                                                              : InstrumentMode::Guitar);
                             stretcher.setSpeed(static_cast<float>(chart.speed_pct) / 100.0f);
+                            reconfigureComper(hud.loop_start_beat, hud.loop_end_beat, hud.live_bpm);
                             HighwayRenderer::updateSmoothFretCamera(chart, hud, 0.0, true);
                             showToast("Hydrated chart from Bitwig: " + chart.title);
                         }
                     }
+                }
+            }
+
+            // Watch NovaRiffShm::audit_generation for live bin/nova-audit-riff --push-overlay updates!
+            uint64_t cur_agen = shm->audit_generation.load(std::memory_order_acquire);
+            if (cur_agen != last_seen_audit_gen) {
+                std::string new_aud_json;
+                uint64_t verified_gen = 0;
+                if (readAuditJson(shm, new_aud_json, &verified_gen)) {
+                    last_seen_audit_gen = verified_gen;
+                    std::vector<RiffBarAudit> parsed_audits;
+                    if (parse_riff_audits_json(new_aud_json, parsed_audits)) {
+                        comper.apply_external_audits(parsed_audits);
+                        hud.has_take_summary = false;
+                        refreshComperHudState();
+                        showToast("NOVA AUDIT: Loaded " + std::to_string(parsed_audits.size()) +
+                                  " bar technique cues", 3.5);
+                    }
+                } else if ((shm->flags.load(std::memory_order_acquire) & kFlagHasAudits) == 0u) {
+                    last_seen_audit_gen = cur_agen;
+                    comper.clear_external_audits();
+                    refreshComperHudState();
                 }
             }
         }
@@ -779,6 +933,124 @@ int main(int argc, char** argv) {
                         showToast(hud.wait_for_note ? "WAIT-FOR-NOTE: ON" : "WAIT-FOR-NOTE: OFF");
                     } else if (HighwayRenderer::PracticeHitboxes::kHelpPill.contains(cx, cy)) {
                         hud.show_help_overlay = !hud.show_help_overlay;
+                    } else if (HighwayRenderer::CoachHitboxes::kDiResetBtn.contains(cx, cy) ||
+                               HighwayRenderer::CoachHitboxes::kDiMeterBar.contains(cx, cy)) {
+                        reset_live_di_peak(local_di_state);
+                        hud.di_peak_hold_dbfs = -120.0;
+                        hud.di_clipped_count = 0;
+                        if (!active_ipc_sock.empty()) {
+                            std::string sock_copy = active_ipc_sock;
+                            std::thread([sock_copy]() { sendResetDiPeakToClapSocket(sock_copy); }).detach();
+                        }
+                        showToast("DI PEAK HOLD & CLIP COUNTER RESET");
+                    } else if (HighwayRenderer::CoachHitboxes::kComperToggleBtn.contains(cx, cy)) {
+                        hud.show_comper_overlay = !hud.show_comper_overlay;
+                        if (hud.show_comper_overlay) refreshComperHudState();
+                    } else if (HighwayRenderer::CoachHitboxes::kQuickPunchInBtn.contains(cx, cy)) {
+                        const RiffBarAudit* worst = nullptr;
+                        for (const auto& ba : hud.bar_audits) {
+                            if (ba.verdict == "REDO_PUNCH_IN" || ba.verdict == "TIGHTEN") {
+                                if (!worst ||
+                                    (ba.verdict == "REDO_PUNCH_IN" && worst->verdict != "REDO_PUNCH_IN") ||
+                                    (ba.verdict == worst->verdict && ba.technique_score < worst->technique_score)) {
+                                    worst = &ba;
+                                }
+                            }
+                        }
+                        if (worst) {
+                            triggerPunchInRedo(*worst);
+                        } else {
+                            hud.show_comper_overlay = !hud.show_comper_overlay;
+                            refreshComperHudState();
+                        }
+                    } else if (hud.show_comper_overlay) {
+                        const int l_start = chart.beatToBarNumber(hud.loop_start_beat);
+                        const int l_end = std::max(l_start, chart.beatToBarNumber(std::max(hud.loop_start_beat, hud.loop_end_beat - 0.01)));
+                        const int grid_bars = std::clamp(l_end - l_start + 1, 1, 8);
+                        if (HighwayRenderer::CoachHitboxes::kComperCloseBtn.contains(cx, cy)) {
+                            hud.show_comper_overlay = false;
+                        } else if (HighwayRenderer::CoachHitboxes::kComperPunchInBtn.contains(cx, cy)) {
+                            const RiffBarAudit* sel = nullptr;
+                            for (const auto& ps : hud.comp_passes) {
+                                if (ps.pass_index == hud.selected_comp_pass) {
+                                    for (const auto& ba : ps.bar_audits) {
+                                        if (ba.bar_index == hud.selected_comp_bar) {
+                                            sel = &ba;
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            if (!sel) {
+                                for (const auto& ba : hud.bar_audits) {
+                                    if (ba.bar_index == hud.selected_comp_bar) {
+                                        sel = &ba;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!sel && !hud.bar_audits.empty()) sel = &hud.bar_audits.front();
+                            if (sel) triggerPunchInRedo(*sel);
+                        } else {
+                            const int n_rows = std::min<int>(6, static_cast<int>(hud.comp_passes.size()));
+                            bool handled_row = false;
+                            for (int r = 0; r < n_rows && !handled_row; ++r) {
+                                const int pass_idx = hud.comp_passes[static_cast<size_t>(r)].pass_index;
+                                if (HighwayRenderer::comperStarBtnRect(r).contains(cx, cy)) {
+                                    bool next_v = !comper.is_take_starred(pass_idx);
+                                    comper.set_take_starred(pass_idx, next_v);
+                                    refreshComperHudState();
+                                    showToast("PASS #" + std::to_string(pass_idx + 1) +
+                                              (next_v ? " STARRED (+8% AUTO-COMP)" : " UNSTARRED"));
+                                    handled_row = true;
+                                } else if (HighwayRenderer::comperTrashBtnRect(r).contains(cx, cy)) {
+                                    bool next_v = !comper.is_take_trashed(pass_idx);
+                                    comper.set_take_trashed(pass_idx, next_v);
+                                    refreshComperHudState();
+                                    showToast("PASS #" + std::to_string(pass_idx + 1) +
+                                              (next_v ? " TRASHED (EXCLUDED)" : " RESTORED"));
+                                    handled_row = true;
+                                } else {
+                                    for (int b = 0; b < grid_bars; ++b) {
+                                        if (HighwayRenderer::comperCellRect(r, b, grid_bars).contains(cx, cy)) {
+                                            hud.selected_comp_pass = pass_idx;
+                                            hud.selected_comp_bar = b;
+                                            handled_row = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Clickable Zone B Bar Tiles -> 1-click Punch-In Redo on flagged REDO/TIGHTEN bars!
+                        const int bpb_c = std::max(1, chart.beats_per_bar);
+                        const int l_start = chart.beatToBarNumber(hud.loop_start_beat);
+                        const int l_end = std::max(l_start, chart.beatToBarNumber(std::max(hud.loop_start_beat, hud.loop_end_beat - 0.01)));
+                        const int n_tiles = std::clamp(l_end - l_start + 1, 1, 8);
+                        for (int ti = 0; ti < n_tiles; ++ti) {
+                            if (HighwayRenderer::zoneBBarTileRect(ti, n_tiles).contains(cx, cy)) {
+                                double b_beat0 = hud.loop_start_beat + static_cast<double>(ti * bpb_c);
+                                const RiffBarAudit* hit_ba = nullptr;
+                                for (const auto& ba : hud.bar_audits) {
+                                    if (ba.bar_index == ti ||
+                                        (ba.end_beat > ba.start_beat + 0.1 &&
+                                         b_beat0 >= ba.start_beat - 0.15 && b_beat0 < ba.end_beat - 0.15)) {
+                                        hit_ba = &ba;
+                                        break;
+                                    }
+                                }
+                                if (hit_ba && (hit_ba->verdict == "REDO_PUNCH_IN" || hit_ba->verdict == "TIGHTEN")) {
+                                    triggerPunchInRedo(*hit_ba);
+                                } else {
+                                    hud.selected_comp_bar = ti;
+                                    hud.show_comper_overlay = true;
+                                    refreshComperHudState();
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
             } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
@@ -789,7 +1061,11 @@ int main(int argc, char** argv) {
                     running = false;
                 } else if (key == SDLK_ESCAPE) {
                     if (hud.show_help_overlay) hud.show_help_overlay = false;
+                    else if (hud.show_comper_overlay) hud.show_comper_overlay = false;
                     else running = false;
+                } else if (key == SDLK_G) {
+                    hud.show_comper_overlay = !hud.show_comper_overlay;
+                    if (hud.show_comper_overlay) refreshComperHudState();
                 } else if (key == SDLK_QUESTION || key == SDLK_F1 ||
                            (key == SDLK_SLASH && (mod & SDL_KMOD_SHIFT))) {
                     hud.show_help_overlay = !hud.show_help_overlay;
@@ -889,7 +1165,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Bidirectional Practice Sync: if Caleb slows down Bitwig's BPM directly, NOVA Riff
+            // Bidirectional Practice Sync: if the user slows down Bitwig's BPM directly, NOVA Riff
             // automatically tracks the slower speed % and illuminates Practice Mode!
             if (hud.wall_time_sec >= ignore_external_bpm_until_sec && hud.base_bpm > 1.0) {
                 int live_pct = std::clamp(static_cast<int>(std::llround((live_daw_bpm / hud.base_bpm) * 100.0)), 25, 150);
@@ -925,6 +1201,11 @@ int main(int argc, char** argv) {
             }
             float pk = std::max(1e-5f, snap.input_peak);
             raw_peak_dbfs = 20.0 * std::log10(static_cast<double>(pk));
+            hud.di_peak_hold_dbfs = static_cast<double>(snap.di_peak_hold_dbfs);
+            hud.di_hum_db = static_cast<double>(snap.di_hum_db);
+            hud.di_clipped_count = snap.di_clipped_count;
+            hud.di_dull_flag = snap.isDiDull();
+            hud.di_hum_flag = snap.isDiHum();
         } else {
             hud.shm_tap_active = false;
             if (!pw_attempted) {
@@ -1062,6 +1343,15 @@ int main(int argc, char** argv) {
         }
 
         if (got_samples > 0) {
+            if (!shm_fresh) {
+                LiveDiFrameMetrics ldm = analyze_live_di_frame(
+                    audio_scratch.data(), got_samples, 48000, local_di_state);
+                hud.di_peak_hold_dbfs = static_cast<double>(ldm.peak_hold_dbfs);
+                hud.di_hum_db = static_cast<double>(ldm.hum_60hz_db);
+                hud.di_clipped_count = ldm.clipped_count;
+                hud.di_dull_flag = ldm.dull_di_flag;
+                hud.di_hum_flag = (ldm.hum_60hz_db > -48.0f);
+            }
             // Capture every single DI sample for gapless LoopComper WAV stitching
             comper.captureBlock(audio_scratch.data(), got_samples, hud.current_beat,
                                 hud.live_bpm, hud.is_playing, hud.is_looping);
@@ -1137,6 +1427,57 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Check for newly finalized off-RT LoopComper pass audits -> Post-Take Coach Toast!
+        {
+            const uint32_t np = std::min<uint32_t>(comper.recordedPassCount(), static_cast<uint32_t>(kMaxCompPasses));
+            for (uint32_t p = 0; p < np; ++p) {
+                if (!announced_pass_audit[p] && comper.has_take_audit(static_cast<int>(p))) {
+                    announced_pass_audit[p] = true;
+                    RiffTakeAudit ta = comper.get_take_audit(static_cast<int>(p));
+                    hud.has_take_summary = true;
+                    hud.latest_tech_score = ta.tech.technique_score;
+                    hud.latest_di_score = ta.di.di_score;
+                    hud.latest_amp_rig = ta.tech.best_amp_rig;
+                    hud.latest_tech_tag = ta.tech.tech_tag;
+                    hud.selected_comp_pass = static_cast<int>(p);
+                    refreshComperHudState();
+
+                    // Pick top coaching focus bar for concise Post-Take Coach Toast
+                    const RiffBarAudit* focus_bar = nullptr;
+                    for (const auto& ba : ta.bar_audits) {
+                        if (ba.verdict == "REDO_PUNCH_IN" || ba.verdict == "TIGHTEN") {
+                            if (!focus_bar ||
+                                (ba.verdict == "REDO_PUNCH_IN" && focus_bar->verdict != "REDO_PUNCH_IN") ||
+                                ba.technique_score < focus_bar->technique_score) {
+                                focus_bar = &ba;
+                            }
+                        }
+                    }
+                    std::string rig_disp = HighwayRenderer::friendlyAmpRigName(ta.tech.best_amp_rig);
+                    char ctoast[220];
+                    if (focus_bar) {
+                        int b_disp = chart.beatToBarNumber(focus_bar->start_beat);
+                        std::snprintf(ctoast, sizeof(ctoast),
+                                      "Pass %u: Tech %.0f | DI %.0f | Fit: %s - B%d %s",
+                                      p + 1u,
+                                      static_cast<double>(ta.tech.technique_score),
+                                      static_cast<double>(ta.di.di_score),
+                                      rig_disp.c_str(),
+                                      b_disp,
+                                      focus_bar->short_cue.c_str());
+                    } else {
+                        std::snprintf(ctoast, sizeof(ctoast),
+                                      "Pass %u: Tech %.0f | DI %.0f | Fit: %s - All bars KEEP",
+                                      p + 1u,
+                                      static_cast<double>(ta.tech.technique_score),
+                                      static_cast<double>(ta.di.di_score),
+                                      rig_disp.c_str());
+                    }
+                    showToast(ctoast, 4.5);
+                }
+            }
+        }
+
         // Smooth & average live tuner readout + needle + bend gauge + DI peak every frame
         tuner_smoother.update(block_pitched, block_midi, block_cents, block_bend,
                               raw_peak_dbfs, dt, hud.wall_time_sec, hud);
@@ -1149,6 +1490,7 @@ int main(int argc, char** argv) {
         SDL_GL_SwapWindow(win);
     }
 
+    comper.wait_for_pending_audits();
     pw_capture.stop();
     if (shm) closeRiffShm(shm);
     ::unlink(kPidFilePath);

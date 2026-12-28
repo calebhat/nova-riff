@@ -1,10 +1,12 @@
 #pragma once
 
+#include "nova_riff_audit.h"
 #include "nova_riff_chart.h"
 
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nova_riff {
@@ -77,6 +79,19 @@ struct HitSpark {
     double spawned_sec = 0.0;
 };
 
+struct CompPassSummary {
+    int pass_index = 0; // 0-based
+    bool recorded = false;
+    bool starred = false;
+    bool trashed = false;
+    bool audit_ready = false;
+    float technique_score = 0.0f;
+    float di_score = 0.0f;
+    std::string best_amp_rig;
+    std::string tech_tag;
+    std::vector<RiffBarAudit> bar_audits;
+};
+
 struct HighwayHudState {
     double current_beat = 32.0;
     double live_bpm = 0.0; // > 1.0 dynamically overrides chart.bpm when SHM/DAW sync is active
@@ -126,6 +141,34 @@ struct HighwayHudState {
     double cam_fret_start = 1.0;
     double cam_num_frets = 15.0;
     bool cam_initialized = false;
+
+    // Live UMC404HD DI Rig Coach Telemetry (lock-free from NovaRiffShm or PipeWire fallback)
+    double di_peak_hold_dbfs = -120.0;
+    double di_hum_db = -120.0;
+    uint32_t di_clipped_count = 0;
+    bool di_dull_flag = false;
+    bool di_hum_flag = false;
+
+    // Latest Take Summary & Effective Bar Audits (local LoopComper + external set_riff_audits)
+    bool has_take_summary = false;
+    float latest_tech_score = 0.0f;
+    float latest_di_score = 0.0f;
+    std::string latest_amp_rig;
+    std::string latest_tech_tag;
+    std::vector<RiffBarAudit> bar_audits;
+
+    // Pinned Punch-In Redo coaching cue (from 1-click Punch-In Redo)
+    int pinned_redo_bar = -1;
+    double pinned_redo_start_beat = 0.0;
+    double pinned_redo_end_beat = 0.0;
+    std::string pinned_redo_cue;
+
+    // Multi-pass Loop Comper interactive overlay state
+    bool show_comper_overlay = false;
+    int selected_comp_pass = 0;
+    int selected_comp_bar = 0;
+    std::vector<CompPassSummary> comp_passes;
+    std::array<uint8_t, 32> comp_winning_pass{};
 };
 
 // Offscreen RGB/RGBA Software Framebuffer + OpenGL 3.3 Core Hardware Presenter
@@ -192,6 +235,22 @@ public:
         static constexpr UiRect kWaitBtn{1304.0f, 798.0f, 104.0f, 28.0f};
         static constexpr UiRect kHelpPill{984.0f, 20.0f, 378.0f, 36.0f};
     };
+
+    struct CoachHitboxes {
+        static constexpr UiRect kDiRigPill{1172.0f, 156.0f, 248.0f, 136.0f};
+        static constexpr UiRect kDiResetBtn{1360.0f, 162.0f, 50.0f, 20.0f};
+        static constexpr UiRect kDiMeterBar{1184.0f, 190.0f, 224.0f, 24.0f};
+        static constexpr UiRect kComperToggleBtn{1184.0f, 594.0f, 224.0f, 28.0f};
+        static constexpr UiRect kQuickPunchInBtn{1184.0f, 628.0f, 224.0f, 28.0f};
+        static constexpr UiRect kComperCloseBtn{1044.0f, 166.0f, 96.0f, 28.0f};
+        static constexpr UiRect kComperPunchInBtn{892.0f, 754.0f, 248.0f, 44.0f};
+    };
+
+    static UiRect zoneBBarTileRect(int tile_idx, int num_loop_bars) noexcept;
+    static UiRect comperStarBtnRect(int row_idx) noexcept;
+    static UiRect comperTrashBtnRect(int row_idx) noexcept;
+    static UiRect comperCellRect(int row_idx, int bar_idx, int num_bars) noexcept;
+    static std::string friendlyAmpRigName(std::string_view rig_slug);
 
     // Studio-grade smoothed tuner & pitch averaging filter (keeps DSP sub-12ms while
     // making the live tuner readout, needle, and bend meter calm and readable).

@@ -872,6 +872,54 @@ std::string HighwayRenderer::midiToNoteName(int midi_note) {
     return std::string(kSharpNames[pc]) + std::to_string(oct);
 }
 
+HighwayRenderer::UiRect HighwayRenderer::zoneBBarTileRect(int tile_idx, int num_loop_bars) noexcept {
+    const int n = std::clamp(num_loop_bars, 1, 8);
+    const int i = std::clamp(tile_idx, 0, n - 1);
+    const float tiles_x0 = 244.0f;
+    const float tiles_total_w = 888.0f;
+    const float tile_gap = 10.0f;
+    const float tile_w = (tiles_total_w - tile_gap * static_cast<float>(n - 1)) / static_cast<float>(n);
+    return UiRect{tiles_x0 + static_cast<float>(i) * (tile_w + tile_gap), 80.0f, tile_w, 52.0f};
+}
+
+HighwayRenderer::UiRect HighwayRenderer::comperStarBtnRect(int row_idx) noexcept {
+    const float ry = 242.0f + static_cast<float>(std::clamp(row_idx, 0, 5)) * 66.0f;
+    return UiRect{384.0f, ry + 12.0f, 34.0f, 34.0f};
+}
+
+HighwayRenderer::UiRect HighwayRenderer::comperTrashBtnRect(int row_idx) noexcept {
+    const float ry = 242.0f + static_cast<float>(std::clamp(row_idx, 0, 5)) * 66.0f;
+    return UiRect{424.0f, ry + 12.0f, 34.0f, 34.0f};
+}
+
+HighwayRenderer::UiRect HighwayRenderer::comperCellRect(int row_idx, int bar_idx, int num_bars) noexcept {
+    const int nb = std::clamp(num_bars, 1, 8);
+    const int b = std::clamp(bar_idx, 0, nb - 1);
+    const float ry = 242.0f + static_cast<float>(std::clamp(row_idx, 0, 5)) * 66.0f;
+    const float gx0 = 472.0f;
+    const float gw = 668.0f;
+    const float gap = 8.0f;
+    const float cw = (gw - gap * static_cast<float>(nb - 1)) / static_cast<float>(nb);
+    return UiRect{gx0 + static_cast<float>(b) * (cw + gap), ry + 6.0f, cw, 48.0f};
+}
+
+std::string HighwayRenderer::friendlyAmpRigName(std::string_view rig_slug) {
+    if (rig_slug == "guitar_cheerleader_punk") return "Cheerleader Punk";
+    if (rig_slug == "guitar_crash_rock") return "Crash Rock";
+    if (rig_slug == "guitar_clean_indie_sparkle") return "Indie Sparkle";
+    if (rig_slug == "guitar_ambient_shimmer") return "Ambient Shimmer";
+    if (rig_slug == "bass_pop_punk_pick") return "Pop-Punk Pick";
+    if (rig_slug == "bass_warm_finger_pocket") return "Warm Finger";
+    if (rig_slug == "bass_gritty_ampeg_drive") return "Ampeg Drive";
+    if (rig_slug == "bass_sub_blend") return "Sub Blend";
+    if (rig_slug.empty()) return "Ready";
+    std::string out(rig_slug);
+    for (char& c : out) {
+        if (c == '_') c = ' ';
+    }
+    return out;
+}
+
 void HighwayRenderer::updateSmoothFretCamera(const RiffChart& chart,
                                              HighwayHudState& state,
                                              double dt_sec,
@@ -1094,16 +1142,45 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     std::snprintf(comp_hdr, sizeof(comp_hdr), "AUTO-COMP: %.1f%%", state.comp_score_pct);
     cv.drawTextClipped(36, 108, 198, comp_hdr, theme.ok.brighten(1.15f), 1, true);
 
-    // Bar Mastery Tiles (x: 244..1132)
-    float tiles_x0 = 244.0f;
-    float tiles_total_w = 888.0f;
-    float tile_gap = 10.0f;
-    float tile_w = (tiles_total_w - tile_gap * static_cast<float>(num_loop_bars - 1)) / static_cast<float>(num_loop_bars);
+    // Bar Mastery Tiles (x: 244..1132, computed via zoneBBarTileRect)
     int cur_bar_num = chart.beatToBarNumber(state.current_beat);
+
+    // Helper to locate a matching bar audit for loop bar tile i (0-based bar_index or beat span)
+    auto findAuditForTile = [&](int tile_idx, double bar_beat0) -> const RiffBarAudit* {
+        for (const auto& ba : state.bar_audits) {
+            if (ba.end_beat > ba.start_beat + 0.1 &&
+                bar_beat0 >= ba.start_beat - 0.15 && bar_beat0 < ba.end_beat - 0.15) {
+                return &ba;
+            }
+        }
+        for (const auto& ba : state.bar_audits) {
+            if (ba.bar_index == tile_idx) {
+                return &ba;
+            }
+        }
+        return nullptr;
+    };
+
+    auto auditVerdictColor = [&](std::string_view v) -> ColorRGBA {
+        if (v == "REDO_PUNCH_IN") return theme.danger;
+        if (v == "TIGHTEN") return theme.warn;
+        return theme.ok;
+    };
+
+    auto auditShortLabel = [&](std::string_view v) -> const char* {
+        if (v == "REDO_PUNCH_IN") return "REDO";
+        if (v == "TIGHTEN") return "TIGHT";
+        return "KEEP";
+    };
 
     for (int i = 0; i < num_loop_bars; ++i) {
         int bnum = loop_bar_start + i;
-        float tx = tiles_x0 + static_cast<float>(i) * (tile_w + tile_gap);
+        UiRect tr = zoneBBarTileRect(i, num_loop_bars);
+        float tx = tr.x;
+        float tile_w_cur = tr.w;
+        double bar_beat0 = state.loop_start_beat + static_cast<double>(i * bpb);
+        const RiffBarAudit* ba = findAuditForTile(i, bar_beat0);
+
         double pct = 0.0;
         bool locked = false;
         auto it = chart.bar_mastery.find(bnum);
@@ -1113,29 +1190,43 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
         }
         bool is_cur_bar = (bnum == cur_bar_num);
 
-        ColorRGBA badge_col = locked ? theme.ok : (pct >= 70.0 ? theme.warn : theme.fg_muted);
+        ColorRGBA badge_col = ba ? auditVerdictColor(ba->verdict)
+                                 : (locked ? theme.ok : (pct >= 70.0 ? theme.warn : theme.fg_muted));
         ColorRGBA tile_bg = is_cur_bar ? theme.bg_panel_elev.brighten(1.22f) : theme.bg_panel_elev;
-        ColorRGBA tile_border = is_cur_bar ? theme.accent : badge_col.withAlpha(170);
+        ColorRGBA tile_border = is_cur_bar ? theme.accent : badge_col.withAlpha(185);
 
-        cv.fillRoundedRect(tx, 80.0f, tile_w, 52.0f, 9.0f, tile_bg, tile_border, is_cur_bar ? 1.8f : 1.1f);
+        cv.fillRoundedRect(tx, 80.0f, tile_w_cur, 52.0f, 9.0f, tile_bg, tile_border, is_cur_bar ? 1.8f : 1.2f);
 
         // Progress bar inside bottom of tile
-        float bar_inner_w = std::max(8.0f, tile_w - 20.0f);
+        float bar_inner_w = std::max(8.0f, tile_w_cur - 20.0f);
         cv.fillRoundedRect(tx + 10.0f, 118.0f, bar_inner_w, 6.0f, 3.0f, ColorRGBA{10, 15, 28, 220});
-        float fill_w = bar_inner_w * static_cast<float>(std::clamp(pct / 100.0, 0.04, 1.0));
+        double bar_pct_val = (pct > 0.01) ? pct : (ba ? static_cast<double>(ba->technique_score) : 0.0);
+        float fill_w = bar_inner_w * static_cast<float>(std::clamp(bar_pct_val / 100.0, 0.04, 1.0));
         cv.fillRoundedRect(tx + 10.0f, 118.0f, fill_w, 6.0f, 3.0f, badge_col);
 
         char b_label[64];
-        if (pct > 0.01) {
+        if (ba) {
+            std::snprintf(b_label, sizeof(b_label), "B%d %.0f", bnum, static_cast<double>(ba->technique_score));
+        } else if (pct > 0.01) {
             std::snprintf(b_label, sizeof(b_label), "B%d  %.0f%% %s",
                           bnum, pct, locked ? "LOCK" : "WORK");
         } else {
             std::snprintf(b_label, sizeof(b_label), "B%d  --%%", bnum);
         }
-        cv.drawTextClipped(static_cast<int>(tx + 12.0f), 94, static_cast<int>(tile_w - 34.0f),
+        int label_max_w = ba ? static_cast<int>(tile_w_cur - 68.0f) : static_cast<int>(tile_w_cur - 34.0f);
+        cv.drawTextClipped(static_cast<int>(tx + 10.0f), 93, std::max(24, label_max_w),
                            b_label, locked ? badge_col.brighten(1.2f) : theme.fg_primary, 1, true);
-        if (locked && tile_w >= 115.0f) {
-            cv.drawCheckIcon(tx + tile_w - 18.0f, 100.0f, 11.0f, theme.ok.brighten(1.2f));
+
+        if (ba && tile_w_cur >= 92.0f) {
+            ColorRGBA vcol = auditVerdictColor(ba->verdict);
+            float pw = 52.0f;
+            cv.fillRoundedRect(tx + tile_w_cur - pw - 6.0f, 87.0f, pw, 20.0f, 5.0f,
+                               vcol.withAlpha(56), vcol.brighten(1.15f), 1.1f);
+            cv.drawTextCentered(static_cast<int>(tx + tile_w_cur - 0.5f * pw - 6.0f), 91,
+                                static_cast<int>(pw - 4.0f), auditShortLabel(ba->verdict),
+                                vcol.brighten(1.3f), 1, false);
+        } else if (locked && tile_w_cur >= 115.0f) {
+            cv.drawCheckIcon(tx + tile_w_cur - 18.0f, 100.0f, 11.0f, theme.ok.brighten(1.2f));
         }
     }
 
@@ -1264,11 +1355,113 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     cv.drawTextClipped(36, 638, 216, fps_buf, theme.fg_muted, 1, false);
 
     // ========================================================================
-    // ZONE D: Right Active Chord Grip & Studio Controls (x: 1172..1420)
+    // ZONE D: Top-Right DI Rig Coach Pill + Active Grip + Comper + Practice
     // ========================================================================
-    cv.fillRoundedRect(1172.0f, 156.0f, 248.0f, 304.0f, 12.0f,
+    // Right Card 0: UMC404HD DI Rig Coach Pill & Traffic-Light Headroom Meter (y: 156..292)
+    {
+        const bool is_bass_inst = (n_strings == 4);
+        const double pk_hold = (state.di_peak_hold_dbfs > -119.0) ? state.di_peak_hold_dbfs : state.input_peak_dbfs;
+        const bool is_clipped = (state.di_clipped_count > 0u) || (pk_hold >= -0.3);
+        const bool is_hot = !is_clipped && (pk_hold > -3.0);
+        const bool is_amber = !is_clipped && !is_hot && (pk_hold > -6.0);
+        const bool is_sweet = !is_clipped && !is_hot && !is_amber && (pk_hold >= -18.0);
+
+        ColorRGBA di_border = is_clipped ? theme.danger
+                              : ((state.di_dull_flag || state.di_hum_flag || is_hot) ? theme.warn
+                              : (is_sweet ? theme.ok.withAlpha(190) : theme.border_subtle));
+        const auto& dp = CoachHitboxes::kDiRigPill;
+        cv.fillRoundedRect(dp.x, dp.y, dp.w, dp.h, 12.0f,
+                           theme.bg_panel.withAlpha(240), di_border, (is_clipped || state.di_dull_flag) ? 1.8f : 1.2f);
+
+        cv.drawTextClipped(1184, 166, 172,
+                           is_bass_inst ? "UMC Ch 2 BASS DI" : "UMC Ch 3 GUITAR DI",
+                           is_bass_inst ? theme.cyan.brighten(1.2f) : theme.warm.brighten(1.2f), 1, true);
+
+        // Clickable [RST] Peak-Hold Reset Button
+        const auto& rst = CoachHitboxes::kDiResetBtn;
+        cv.fillRoundedRect(rst.x, rst.y, rst.w, rst.h, 5.0f,
+                           is_clipped ? theme.danger.withAlpha(85) : theme.bg_panel_elev,
+                           is_clipped ? theme.danger : theme.border_subtle, 1.0f);
+        cv.drawTextCentered(static_cast<int>(rst.x + 0.5f * rst.w), static_cast<int>(rst.y + 4.0f),
+                            static_cast<int>(rst.w - 4.0f), "RST",
+                            is_clipped ? ColorRGBA{255, 255, 255, 255} : theme.fg_muted, 1, false);
+
+        // Traffic-Light Headroom Meter (-48 .. -18 .. -6 .. -3 .. 0 dBFS)
+        const auto& mb = CoachHitboxes::kDiMeterBar;
+        cv.fillRoundedRect(mb.x, mb.y, mb.w, mb.h, 6.0f, ColorRGBA{9, 13, 24, 245}, theme.border_subtle, 1.0f);
+        auto dbToX = [&](double db) -> float {
+            double norm = std::clamp((db + 48.0) / 48.0, 0.0, 1.0);
+            return mb.x + 2.0f + static_cast<float>(norm) * (mb.w - 4.0f);
+        };
+        // Subtle sweet-spot / amber / red reference rails along bottom 4px of meter
+        const float x_m18 = dbToX(-18.0);
+        const float x_m6 = dbToX(-6.0);
+        const float x_m3 = dbToX(-3.0);
+        const float x_0 = mb.x + mb.w - 2.0f;
+        cv.fillRoundedRect(x_m18, mb.y + mb.h - 5.0f, x_m6 - x_m18, 3.0f, 1.0f, theme.ok.withAlpha(110));
+        cv.fillRoundedRect(x_m6, mb.y + mb.h - 5.0f, x_m3 - x_m6, 3.0f, 1.0f, theme.warn.withAlpha(135));
+        cv.fillRoundedRect(x_m3, mb.y + mb.h - 5.0f, x_0 - x_m3, 3.0f, 1.0f, theme.danger.withAlpha(170));
+
+        // Live meter fill (traffic-light color)
+        ColorRGBA pk_col = (is_clipped || is_hot) ? theme.danger
+                           : (is_amber ? theme.warn : (is_sweet ? theme.ok : theme.accent));
+        float fill_x = dbToX(state.input_peak_dbfs);
+        if (fill_x > mb.x + 4.0f) {
+            cv.fillRoundedRect(mb.x + 2.0f, mb.y + 3.0f, fill_x - (mb.x + 2.0f), mb.h - 9.0f, 4.0f, pk_col.withAlpha(185));
+        }
+        // Crisp Peak-Hold Needle
+        float hold_x = dbToX(pk_hold);
+        cv.drawLineAA(hold_x, mb.y + 2.0f, hold_x, mb.y + mb.h - 2.0f, 2.4f,
+                      is_clipped ? theme.danger.brighten(1.3f) : ColorRGBA{248, 250, 252, 240});
+
+        char pk_txt[48];
+        if (is_clipped) {
+            std::snprintf(pk_txt, sizeof(pk_txt), "CLIP x%u (%.1f dB)", state.di_clipped_count, pk_hold);
+        } else if (pk_hold <= -90.0) {
+            std::snprintf(pk_txt, sizeof(pk_txt), "PK -- dBFS (-18..-6)");
+        } else {
+            std::snprintf(pk_txt, sizeof(pk_txt), "PK %+.1f dBFS", pk_hold);
+        }
+        cv.drawTextCentered(static_cast<int>(mb.x + 0.5f * mb.w), static_cast<int>(mb.y + 5.0f),
+                            static_cast<int>(mb.w - 8.0f), pk_txt,
+                            is_clipped ? ColorRGBA{255, 240, 240, 255} : theme.fg_primary, 1, true);
+
+        // Live Indicator Chips: [INST HI-Z OK / CHECK INST] & [HUM OK / 60Hz HUM]
+        ColorRGBA inst_c = state.di_dull_flag ? theme.warn : theme.ok;
+        cv.fillRoundedRect(1184.0f, 222.0f, 134.0f, 24.0f, 6.0f,
+                           inst_c.withAlpha(state.di_dull_flag ? 70 : 34), inst_c.withAlpha(200), 1.1f);
+        cv.drawTextCentered(1251, 228, 128,
+                            state.di_dull_flag ? "CHECK INST" : "INST HI-Z OK",
+                            inst_c.brighten(1.25f), 1, state.di_dull_flag);
+
+        cv.fillRoundedRect(1324.0f, 222.0f, 84.0f, 24.0f, 6.0f,
+                           state.di_hum_flag ? theme.danger.withAlpha(70) : theme.bg_panel_elev,
+                           state.di_hum_flag ? theme.danger : theme.border_subtle, 1.1f);
+        cv.drawTextCentered(1366, 228, 78,
+                            state.di_hum_flag ? "60Hz HUM" : "HUM OK",
+                            state.di_hum_flag ? theme.danger.brighten(1.3f) : theme.fg_muted, 1, state.di_hum_flag);
+
+        // Latest Take Summary Badge: TECH xx | DI xx | FIT: <amp_rig>
+        cv.fillRoundedRect(1184.0f, 254.0f, 224.0f, 28.0f, 6.0f,
+                           theme.bg_panel_elev, theme.accent.withAlpha(140), 1.0f);
+        char sum_buf[96];
+        if (state.has_take_summary) {
+            std::string rig = friendlyAmpRigName(state.latest_amp_rig);
+            std::snprintf(sum_buf, sizeof(sum_buf), "T:%.0f D:%.0f | %s",
+                          static_cast<double>(state.latest_tech_score),
+                          static_cast<double>(state.latest_di_score),
+                          rig.c_str());
+        } else {
+            std::snprintf(sum_buf, sizeof(sum_buf), "TECH -- | DI -- | READY");
+        }
+        cv.drawTextClipped(1192, 262, 208, sum_buf,
+                           state.has_take_summary ? theme.fg_primary : theme.fg_muted, 1, state.has_take_summary);
+    }
+
+    // Right Card 1: Active / Next Chord Grip (y: 302..578, height 276)
+    cv.fillRoundedRect(1172.0f, 302.0f, 248.0f, 276.0f, 12.0f,
                        theme.bg_panel.withAlpha(235), theme.border_subtle, 1.1f);
-    cv.drawTextClipped(1188, 170, 216, "ACTIVE / NEXT GRIP", theme.fg_muted, 1, false);
+    cv.drawTextClipped(1188, 314, 216, "ACTIVE / NEXT GRIP", theme.fg_muted, 1, false);
 
     // Find active or upcoming chord/event
     const RiffEvent* focus_ev = nullptr;
@@ -1290,20 +1483,20 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     std::string grip_title = (focus_ev && !focus_ev->chord_name.empty())
                                  ? focus_ev->chord_name
                                  : (n_strings == 4 ? "POCKET GROOVE" : "LEAD RIFF");
-    cv.fillRoundedRect(1188.0f, 192.0f, 216.0f, 38.0f, 8.0f,
+    cv.fillRoundedRect(1188.0f, 334.0f, 216.0f, 34.0f, 8.0f,
                        theme.accent.withAlpha(46), theme.accent.withAlpha(185), 1.1f);
-    cv.drawTextCentered(1296, 205, 200, grip_title, theme.fg_primary, 1, true);
+    cv.drawTextCentered(1296, 345, 200, grip_title, theme.fg_primary, 1, true);
 
     char hb_lbl[64];
     std::snprintf(hb_lbl, sizeof(hb_lbl), "HAND: FRETS %d-%d",
                   cur_hb.fret, cur_hb.fret + cur_hb.span - 1);
-    cv.drawTextClipped(1188, 242, 216, hb_lbl, theme.cyan.brighten(1.2f), 1, false);
+    cv.drawTextClipped(1188, 378, 216, hb_lbl, theme.cyan.brighten(1.2f), 1, false);
 
-    // Mini Fretboard Grip Box (x: 1196..1396, y: 268..434)
+    // Mini Fretboard Grip Box (x: 1196..1396, y: 404..552)
     float gx0 = 1204.0f;
-    float gy0 = 272.0f;
+    float gy0 = 408.0f;
     float gw = 188.0f;
-    float gh = 152.0f;
+    float gh = 136.0f;
     cv.fillRoundedRect(gx0 - 8.0f, gy0 - 8.0f, gw + 16.0f, gh + 28.0f, 8.0f,
                        ColorRGBA{9, 13, 24, 240}, theme.border_subtle, 1.0f);
 
@@ -1342,7 +1535,7 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
             } else if (fr > 0) {
                 int rel = std::clamp(fr - grip_base_fret, 0, 3);
                 float dx = gx0 + (static_cast<float>(rel) + 0.5f) * (gw / 4.0f);
-                cv.fillRoundedRect(dx - 10.0f, sy - 10.0f, 20.0f, 20.0f, 10.0f, scol, ColorRGBA{255, 255, 255, 230}, 1.2f);
+                cv.fillRoundedRect(dx - 9.0f, sy - 9.0f, 18.0f, 18.0f, 9.0f, scol, ColorRGBA{255, 255, 255, 230}, 1.2f);
                 if (fg > 0) {
                     char fstr[16];
                     std::snprintf(fstr, sizeof(fstr), "%d", fg);
@@ -1353,17 +1546,54 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
         }
     }
 
-    // Right Controls Card (y: 474..684)
-    cv.fillRoundedRect(1172.0f, 474.0f, 248.0f, 210.0f, 12.0f,
-                       theme.bg_panel.withAlpha(235), theme.border_subtle, 1.1f);
-    cv.drawTextClipped(1188, 488, 216, "STUDIO SHORTCUTS", theme.fg_muted, 1, false);
-    cv.drawTextClipped(1188, 512, 216, "[SPACE] Play / Pause", theme.fg_primary, 1, false);
-    cv.drawTextClipped(1188, 534, 216, "[P] Practice  [W] Wait", theme.warn.brighten(1.15f), 1, false);
-    cv.drawTextClipped(1188, 556, 216, "[[ / ]] Speed -5/+5%", theme.fg_primary, 1, false);
-    cv.drawTextClipped(1188, 578, 216, "[- / =] Loop -4/+4 Bar", theme.fg_primary, 1, false);
-    cv.drawTextClipped(1188, 600, 216, "[1-5] Difficulty Level", theme.fg_primary, 1, false);
-    cv.drawTextClipped(1188, 622, 216, "[C] Comp  [M] Replace", theme.warm.brighten(1.15f), 1, false);
-    cv.drawTextClipped(1188, 644, 216, "[R] Loop [I] Flip [Q]", theme.fg_muted, 1, false);
+    // Right Card 2: Loop Comper & 1-Click Punch-In Redo Card (y: 586..686, height 100)
+    {
+        const RiffBarAudit* worst_bar = nullptr;
+        for (const auto& ba : state.bar_audits) {
+            if (ba.verdict == "REDO_PUNCH_IN" || ba.verdict == "TIGHTEN") {
+                if (!worst_bar ||
+                    (ba.verdict == "REDO_PUNCH_IN" && worst_bar->verdict != "REDO_PUNCH_IN") ||
+                    (ba.verdict == worst_bar->verdict && ba.technique_score < worst_bar->technique_score)) {
+                    worst_bar = &ba;
+                }
+            }
+        }
+
+        cv.fillRoundedRect(1172.0f, 586.0f, 248.0f, 100.0f, 12.0f,
+                           theme.bg_panel.withAlpha(238),
+                           state.show_comper_overlay ? theme.accent : theme.border_subtle,
+                           state.show_comper_overlay ? 1.6f : 1.1f);
+
+        const auto& cb = CoachHitboxes::kComperToggleBtn;
+        cv.fillRoundedRect(cb.x, cb.y, cb.w, cb.h, 6.0f,
+                           state.show_comper_overlay ? theme.accent.withAlpha(82) : theme.bg_panel_elev,
+                           theme.accent.withAlpha(190), 1.2f);
+        char comp_btn[64];
+        std::snprintf(comp_btn, sizeof(comp_btn), "[G] COMPER (%zu PASS)", state.comp_passes.size());
+        cv.drawTextCentered(static_cast<int>(cb.x + 0.5f * cb.w), static_cast<int>(cb.y + 8.0f),
+                            static_cast<int>(cb.w - 8.0f), comp_btn,
+                            state.show_comper_overlay ? ColorRGBA{255, 255, 255, 255} : theme.accent.brighten(1.25f), 1, true);
+
+        const auto& pb = CoachHitboxes::kQuickPunchInBtn;
+        if (worst_bar) {
+            ColorRGBA pcol = auditVerdictColor(worst_bar->verdict);
+            cv.fillRoundedRect(pb.x, pb.y, pb.w, pb.h, 6.0f,
+                               pcol.withAlpha(65), pcol.brighten(1.2f), 1.3f);
+            char ptxt[64];
+            int b_disp = chart.beatToBarNumber(worst_bar->start_beat);
+            std::snprintf(ptxt, sizeof(ptxt), "PUNCH-IN REDO B%d", b_disp);
+            cv.drawTextCentered(static_cast<int>(pb.x + 0.5f * pb.w), static_cast<int>(pb.y + 8.0f),
+                                static_cast<int>(pb.w - 8.0f), ptxt,
+                                pcol.brighten(1.35f), 1, true);
+        } else {
+            cv.fillRoundedRect(pb.x, pb.y, pb.w, pb.h, 6.0f,
+                               theme.ok.withAlpha(28), theme.ok.withAlpha(120), 1.0f);
+            cv.drawTextCentered(static_cast<int>(pb.x + 0.5f * pb.w), static_cast<int>(pb.y + 8.0f),
+                                static_cast<int>(pb.w - 8.0f), "ALL BARS CLEAN",
+                                theme.ok.brighten(1.2f), 1, false);
+        }
+        cv.drawTextCentered(1296, 666, 224, "[SPC] [P] [C] [G] [?]", theme.fg_muted, 1, false);
+    }
 
     // Right Card 3: Clickable Practice Mode & Bidirectional BPM Control (x: 1172..1420, y: 696..842)
     cv.fillRoundedRect(1172.0f, 696.0f, 248.0f, 146.0f, 12.0f,
@@ -1542,6 +1772,45 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
     }
 
     // Perspective Beat & Barlines across the Highway Floor (with clean right-edge Bar labels)
+    // Plus Color-Coded Bar Audit Brackets & Floor Tints (KEEP emerald / TIGHTEN amber / REDO coral)
+    for (const auto& ba : state.bar_audits) {
+        double bs = ba.start_beat;
+        double be = (ba.end_beat > ba.start_beat + 0.1) ? ba.end_beat : (ba.start_beat + static_cast<double>(bpb));
+        float z0 = static_cast<float>(std::max(0.0, bs - state.current_beat));
+        float z1 = static_cast<float>(std::min(static_cast<double>(proj.z_max), be - state.current_beat));
+        if (z1 <= 0.0f || z0 >= proj.z_max || z1 <= z0) continue;
+
+        ColorRGBA vcol = auditVerdictColor(ba.verdict);
+        const bool is_flagged = (ba.verdict == "REDO_PUNCH_IN" || ba.verdict == "TIGHTEN");
+        uint8_t floor_a = (ba.verdict == "REDO_PUNCH_IN") ? 38 : (ba.verdict == "TIGHTEN" ? 26 : 14);
+        cv.fillQuadAA(
+            {proj.fretWireX(0.0f, z1), proj.floorY(z1)},
+            {proj.fretWireX(proj.num_frets, z1), proj.floorY(z1)},
+            {proj.fretWireX(proj.num_frets, z0), proj.floorY(z0)},
+            {proj.fretWireX(0.0f, z0), proj.floorY(z0)},
+            vcol.withAlpha(floor_a));
+
+        // Glowing left & right highway edge brackets anchoring the bar audit directly to start_beat..end_beat
+        float thick = is_flagged ? 4.2f : 2.6f;
+        cv.drawLineAA(proj.fretWireX(0.0f, z1), proj.floorY(z1),
+                      proj.fretWireX(0.0f, z0), proj.floorY(z0), thick, vcol.brighten(1.15f).withAlpha(230));
+        cv.drawLineAA(proj.fretWireX(proj.num_frets, z1), proj.floorY(z1),
+                      proj.fretWireX(proj.num_frets, z0), proj.floorY(z0), thick, vcol.brighten(1.15f).withAlpha(230));
+
+        // Right-edge verdict pill centered on the bar segment
+        float zm = 0.5f * (z0 + z1);
+        if (zm >= 0.35f && zm <= proj.z_max - 0.35f) {
+            float rx = proj.fretWireX(proj.num_frets, zm) + 8.0f;
+            float ry = proj.floorY(zm);
+            if (rx + 56.0f < 1164.0f) {
+                cv.fillRoundedRect(rx, ry - 9.0f, 54.0f, 18.0f, 4.0f,
+                                   vcol.withAlpha(62), vcol.brighten(1.2f), 1.1f);
+                cv.drawTextCentered(static_cast<int>(rx + 27.0f), static_cast<int>(ry - 6.0f),
+                                    50, auditShortLabel(ba.verdict), vcol.brighten(1.35f), 1, false);
+            }
+        }
+    }
+
     double first_grid_beat = std::ceil(state.current_beat);
     for (double gb = first_grid_beat; gb <= state.current_beat + proj.z_max + 0.01; gb += 1.0) {
         float z = static_cast<float>(gb - state.current_beat);
@@ -2266,10 +2535,246 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
                            theme.bg_panel_elev.withAlpha(242), g_col, 1.5f);
         cv.drawTextCentered(720, 861, jw - 10, j_buf, g_col.brighten(1.25f), 1, true);
     } else if (!state.status_toast.empty() && state.wall_time_sec < state.status_toast_until_sec) {
-        int tw = std::min(620, Canvas::measureText(state.status_toast, 1) + 28);
+        int tw = std::min(880, Canvas::measureText(state.status_toast, 1) + 28);
         cv.fillRoundedRect(720.0f - 0.5f * tw, 852.0f, static_cast<float>(tw), 30.0f, 8.0f,
                            theme.bg_panel_elev.withAlpha(245), theme.accent, 1.4f);
         cv.drawTextCentered(720, 861, tw - 12, state.status_toast, theme.fg_primary, 1, true);
+    }
+
+    // ========================================================================
+    // ZONE E2: Upper-Highway In-Take Technique Banner & Punch-In Countdown
+    // (y: 148..204, strictly clear of horizon y_far=216 and side panels!)
+    // ========================================================================
+    {
+        const RiffBarAudit* active_flagged = nullptr;
+        const RiffBarAudit* approaching_flagged = nullptr;
+        double approach_beats = 99.0;
+
+        for (const auto& ba : state.bar_audits) {
+            if (ba.verdict != "REDO_PUNCH_IN" && ba.verdict != "TIGHTEN") continue;
+            double bs = ba.start_beat;
+            double be = (ba.end_beat > bs + 0.1) ? ba.end_beat : (bs + static_cast<double>(bpb));
+            if (state.current_beat >= bs - 0.05 && state.current_beat < be) {
+                active_flagged = &ba;
+                break;
+            }
+            double dist = bs - state.current_beat;
+            if (dist >= 0.1 && dist <= 4.0 && dist < approach_beats) {
+                approach_beats = dist;
+                approaching_flagged = &ba;
+            }
+        }
+
+        const RiffBarAudit* banner_bar = active_flagged ? active_flagged : approaching_flagged;
+        const bool use_pinned = (!banner_bar && state.pinned_redo_bar >= 0 && !state.pinned_redo_cue.empty());
+
+        if (banner_bar || use_pinned) {
+            ColorRGBA bcol = theme.warn;
+            std::string headline;
+            std::string countdown_txt;
+
+            if (banner_bar) {
+                bcol = auditVerdictColor(banner_bar->verdict);
+                int bnum = chart.beatToBarNumber(banner_bar->start_beat);
+                const char* vtag = (banner_bar->verdict == "REDO_PUNCH_IN") ? "REDO" : "TIGHTEN";
+                headline = "B" + std::to_string(bnum) + " " + vtag + ": " +
+                           (banner_bar->short_cue.empty() ? "Clean up attack & muting" : banner_bar->short_cue);
+                if (!active_flagged && approaching_flagged) {
+                    char cbuf[48];
+                    std::snprintf(cbuf, sizeof(cbuf), "PUNCH-IN IN %.1f BEATS", approach_beats);
+                    countdown_txt = cbuf;
+                } else {
+                    countdown_txt = (banner_bar->verdict == "REDO_PUNCH_IN") ? "PUNCH-IN NOW" : "FOCUS BAR";
+                }
+            } else {
+                bcol = theme.danger;
+                int bnum = chart.beatToBarNumber(state.pinned_redo_start_beat);
+                headline = "B" + std::to_string(bnum) + " PUNCH-IN: " + state.pinned_redo_cue;
+                double dist = state.pinned_redo_start_beat - state.current_beat;
+                if (dist >= 0.1 && dist <= 4.5) {
+                    char cbuf[48];
+                    std::snprintf(cbuf, sizeof(cbuf), "PUNCH-IN IN %.1f BEATS", dist);
+                    countdown_txt = cbuf;
+                } else {
+                    countdown_txt = "LOOP REDO ACTIVE";
+                }
+            }
+
+            cv.fillRoundedRect(292.0f, 150.0f, 856.0f, 52.0f, 10.0f,
+                               ColorRGBA{14, 20, 36, 242}, bcol.brighten(1.15f), 1.8f);
+            // Left countdown / status badge
+            cv.fillRoundedRect(302.0f, 160.0f, 204.0f, 32.0f, 7.0f,
+                               bcol.withAlpha(78), bcol.brighten(1.25f), 1.2f);
+            cv.drawTextCentered(404, 170, 194, countdown_txt, ColorRGBA{255, 255, 255, 255}, 1, true);
+            // Right coaching cue text
+            cv.drawTextClipped(518, 170, 618, headline, bcol.brighten(1.35f), 1, true);
+        }
+    }
+
+    // ========================================================================
+    // ZONE E3: Multi-Pass Loop Comper & Technique Overlay (show_comper_overlay)
+    // ========================================================================
+    if (state.show_comper_overlay) {
+        cv.fillRoundedRect(280.0f, 152.0f, 880.0f, 682.0f, 14.0f,
+                           ColorRGBA{10, 15, 28, 248}, theme.accent, 2.0f);
+        cv.drawTextClipped(302, 172, 680, "MULTI-PASS LOOP COMPER  &  TECHNIQUE AUDITOR",
+                           theme.accent.brighten(1.3f), 1, true);
+
+        const auto& cl = CoachHitboxes::kComperCloseBtn;
+        cv.fillRoundedRect(cl.x, cl.y, cl.w, cl.h, 7.0f,
+                           theme.bg_panel_elev, theme.border_subtle, 1.1f);
+        cv.drawTextCentered(static_cast<int>(cl.x + 0.5f * cl.w), static_cast<int>(cl.y + 8.0f),
+                            static_cast<int>(cl.w - 6.0f), "[G] CLOSE", theme.fg_primary, 1, false);
+
+        const int grid_bars = std::clamp(num_loop_bars, 1, 8);
+        // Column headers
+        cv.drawTextClipped(302, 214, 78, "PASS", theme.fg_muted, 1, false);
+        cv.drawTextClipped(384, 214, 78, "STAR/X", theme.fg_muted, 1, false);
+        for (int b = 0; b < grid_bars; ++b) {
+            UiRect cr = comperCellRect(0, b, grid_bars);
+            char bh[24];
+            std::snprintf(bh, sizeof(bh), "BAR %d", loop_bar_start + b);
+            cv.drawTextCentered(static_cast<int>(cr.x + 0.5f * cr.w), 214, static_cast<int>(cr.w),
+                                bh, theme.fg_primary, 1, true);
+        }
+
+        const int n_rows = std::min<int>(6, static_cast<int>(state.comp_passes.size()));
+        const RiffBarAudit* inspected_bar = nullptr;
+        const CompPassSummary* inspected_pass = nullptr;
+
+        if (n_rows == 0) {
+            cv.fillRoundedRect(302.0f, 254.0f, 836.0f, 120.0f, 10.0f,
+                               theme.bg_panel_elev, theme.border_subtle, 1.0f);
+            cv.drawTextCentered(720, 298, 780, "RECORD A LOOP PASS TO AUTO-AUDIT & COMP TAKES",
+                                theme.fg_primary, 1, true);
+            cv.drawTextCentered(720, 324, 780, "External NOVA audits pushed via bin/nova-audit-riff also appear below",
+                                theme.fg_muted, 1, false);
+        }
+
+        for (int r = 0; r < n_rows; ++r) {
+            const auto& ps = state.comp_passes[static_cast<size_t>(r)];
+            const float ry = 242.0f + static_cast<float>(r) * 66.0f;
+            const bool is_sel_pass = (ps.pass_index == state.selected_comp_pass);
+            if (is_sel_pass) inspected_pass = &ps;
+
+            ColorRGBA row_bg = ps.trashed ? ColorRGBA{24, 14, 18, 210}
+                                          : (is_sel_pass ? theme.bg_panel_elev.brighten(1.15f) : theme.bg_panel_elev);
+            cv.fillRoundedRect(296.0f, ry, 848.0f, 60.0f, 9.0f,
+                               row_bg, ps.starred ? theme.warn : theme.border_subtle, ps.starred ? 1.5f : 1.0f);
+
+            char plbl[48];
+            std::snprintf(plbl, sizeof(plbl), "P%d", ps.pass_index + 1);
+            cv.drawTextClipped(306, static_cast<int>(ry + 10.0f), 74, plbl,
+                               ps.trashed ? theme.fg_muted : theme.fg_primary, 1, true);
+            if (ps.audit_ready) {
+                char scbuf[48];
+                std::snprintf(scbuf, sizeof(scbuf), "T%.0f D%.0f",
+                              static_cast<double>(ps.technique_score), static_cast<double>(ps.di_score));
+                cv.drawTextClipped(304, static_cast<int>(ry + 34.0f), 78, scbuf, theme.cyan.brighten(1.15f), 1, false);
+            }
+
+            // Clickable Star (*) button
+            UiRect sr = comperStarBtnRect(r);
+            cv.fillRoundedRect(sr.x, sr.y, sr.w, sr.h, 6.0f,
+                               ps.starred ? theme.warn.withAlpha(88) : ColorRGBA{14, 20, 34, 230},
+                               ps.starred ? theme.warn.brighten(1.3f) : theme.border_subtle, 1.2f);
+            cv.drawTextCentered(static_cast<int>(sr.x + 0.5f * sr.w), static_cast<int>(sr.y + 10.0f),
+                                28, "*", ps.starred ? theme.warn.brighten(1.4f) : theme.fg_muted, 1, true);
+
+            // Clickable Trash (X) button
+            UiRect tr = comperTrashBtnRect(r);
+            cv.fillRoundedRect(tr.x, tr.y, tr.w, tr.h, 6.0f,
+                               ps.trashed ? theme.danger.withAlpha(88) : ColorRGBA{14, 20, 34, 230},
+                               ps.trashed ? theme.danger.brighten(1.25f) : theme.border_subtle, 1.2f);
+            cv.drawTextCentered(static_cast<int>(tr.x + 0.5f * tr.w), static_cast<int>(tr.y + 10.0f),
+                                28, "X", ps.trashed ? theme.danger.brighten(1.35f) : theme.fg_muted, 1, true);
+
+            // Per-bar audit cells
+            for (int b = 0; b < grid_bars; ++b) {
+                UiRect cr = comperCellRect(r, b, grid_bars);
+                const RiffBarAudit* ba = nullptr;
+                for (const auto& item : ps.bar_audits) {
+                    if (item.bar_index == b) {
+                        ba = &item;
+                        break;
+                    }
+                }
+                const bool is_winner = (!ps.trashed && static_cast<int>(state.comp_winning_pass[static_cast<size_t>(b)]) == ps.pass_index);
+                const bool is_sel_cell = (is_sel_pass && b == state.selected_comp_bar);
+                if (is_sel_cell && ba) inspected_bar = ba;
+
+                ColorRGBA vcol = ba ? auditVerdictColor(ba->verdict) : theme.fg_muted;
+                ColorRGBA cbg = ps.trashed ? ColorRGBA{22, 16, 20, 180} : vcol.withAlpha(is_sel_cell ? 72 : 34);
+                ColorRGBA cbd = is_sel_cell ? ColorRGBA{255, 255, 255, 240}
+                                            : (is_winner ? theme.warn.brighten(1.25f) : vcol.withAlpha(185));
+                cv.fillRoundedRect(cr.x, cr.y, cr.w, cr.h, 7.0f, cbg, cbd, (is_sel_cell || is_winner) ? 2.0f : 1.1f);
+
+                const char* vtxt = ba ? auditShortLabel(ba->verdict) : "--";
+                cv.drawTextCentered(static_cast<int>(cr.x + 0.5f * cr.w), static_cast<int>(cr.y + 8.0f),
+                                    static_cast<int>(cr.w - 6.0f), vtxt,
+                                    ps.trashed ? theme.fg_muted : vcol.brighten(1.35f), 1, true);
+                if (ba) {
+                    char bsc[32];
+                    std::snprintf(bsc, sizeof(bsc), "%.0f%s",
+                                  static_cast<double>(ba->technique_score), is_winner ? " *" : "");
+                    cv.drawTextCentered(static_cast<int>(cr.x + 0.5f * cr.w), static_cast<int>(cr.y + 27.0f),
+                                        static_cast<int>(cr.w - 6.0f), bsc,
+                                        is_winner ? theme.warn.brighten(1.3f) : theme.fg_primary, 1, false);
+                }
+            }
+        }
+
+        // Fall back to effective bar audit if no pass-specific bar audit is selected
+        if (!inspected_bar && !state.bar_audits.empty()) {
+            for (const auto& ba : state.bar_audits) {
+                if (ba.bar_index == state.selected_comp_bar) {
+                    inspected_bar = &ba;
+                    break;
+                }
+            }
+            if (!inspected_bar) inspected_bar = &state.bar_audits.front();
+        }
+
+        // Inspector Footer (y: 660..818)
+        cv.fillRoundedRect(296.0f, 660.0f, 848.0f, 158.0f, 10.0f,
+                           theme.bg_panel_elev, theme.border_subtle, 1.2f);
+        if (inspected_bar) {
+            ColorRGBA icol = auditVerdictColor(inspected_bar->verdict);
+            int b_disp = chart.beatToBarNumber(inspected_bar->start_beat);
+            char hdr[128];
+            std::snprintf(hdr, sizeof(hdr), "BAR %d  |  %s  |  TECH %.0f  |  DI %.0f  |  DI FLAG: %s",
+                          b_disp, inspected_bar->verdict.c_str(),
+                          static_cast<double>(inspected_bar->technique_score),
+                          static_cast<double>(inspected_bar->di_score),
+                          inspected_bar->di_flag.c_str());
+            cv.drawTextClipped(314, 676, 812, hdr, icol.brighten(1.3f), 1, true);
+
+            cv.drawTextClipped(314, 706, 812,
+                               "COACH: " + (inspected_bar->short_cue.empty() ? std::string("Clean take") : inspected_bar->short_cue),
+                               theme.fg_primary, 1, true);
+
+            std::string rig_str = "AMP RIG FIT: " + friendlyAmpRigName(
+                !inspected_bar->amp_rig_hint.empty()
+                    ? inspected_bar->amp_rig_hint
+                    : (inspected_pass ? inspected_pass->best_amp_rig : state.latest_amp_rig));
+            cv.drawTextClipped(314, 734, 560, rig_str, theme.cyan.brighten(1.25f), 1, false);
+            cv.drawTextClipped(314, 766, 560,
+                               "Click * to boost (+8%) or X to exclude pass from auto-comp",
+                               theme.fg_muted, 1, false);
+
+            // Prominent 1-Click PUNCH-IN REDO Button
+            const auto& pb = CoachHitboxes::kComperPunchInBtn;
+            ColorRGBA pcol = (inspected_bar->verdict == "KEEP") ? theme.accent : icol;
+            cv.fillRoundedRect(pb.x, pb.y, pb.w, pb.h, 8.0f,
+                               pcol.withAlpha(82), pcol.brighten(1.3f), 1.6f);
+            char pbtn[48];
+            std::snprintf(pbtn, sizeof(pbtn), "PUNCH-IN REDO BAR %d", b_disp);
+            cv.drawTextCentered(static_cast<int>(pb.x + 0.5f * pb.w), static_cast<int>(pb.y + 16.0f),
+                                static_cast<int>(pb.w - 12.0f), pbtn, ColorRGBA{255, 255, 255, 255}, 1, true);
+        } else {
+            cv.drawTextClipped(314, 718, 812, "No bar technique audits yet - play a loop pass or run bin/nova-audit-riff --push-overlay",
+                               theme.fg_muted, 1, false);
+        }
     }
 
     // ========================================================================
@@ -2290,11 +2795,11 @@ void HighwayRenderer::renderToRgbaBuffer(int width,
         };
         const std::pair<const char*, const char*> kRightKeys[] = {
             {"[C]", "Drop Multi-Pass Stitched Auto-Comp to Bitwig"},
+            {"[G]", "Open / Close Loop Comper & Technique Auditor"},
             {"[M]", "Toggle Re-Comp Replace Old Clip vs Layer"},
             {"[I]", "Invert String Order (Rocksmith vs Tab)"},
             {"[T]", "Toggle Precision Cents Tuner Focus"},
-            {"[?]", "Show / Hide This Shortcuts Overlay"},
-            {"[Q]", "Quit NOVA Riff Cleanly"},
+            {"[?] / [Q]", "Toggle Help Overlay  |  Quit NOVA Riff"},
         };
 
         for (int i = 0; i < 6; ++i) {

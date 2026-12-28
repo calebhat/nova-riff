@@ -152,7 +152,7 @@ g++ -std=c++20 -O3 -fPIC -fvisibility=hidden -shared \
 
 ## License & Third-Party Attribution
 
-**NOVA Riff** is released under the **MIT License** (`Copyright (c) 2026 Caleb Hattingh`). See [`LICENSE`](LICENSE) for full terms.
+**NOVA Riff** is released under the **MIT License** (`Copyright (c) 2026 calebhat`). See [`LICENSE`](LICENSE) for full terms.
 
 NOVA Riff gratefully builds on the following MIT-licensed open-source projects:
 

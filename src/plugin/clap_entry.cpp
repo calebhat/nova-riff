@@ -1,7 +1,7 @@
 /*
  * MIT License
  *
- * Copyright (c) 2026 Caleb Hattingh
+ * Copyright (c) 2026 calebhat
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -22,6 +22,7 @@
  * SOFTWARE.
  */
 
+#include "nova_riff_audit.h"
 #include "nova_riff_clap.h"
 
 #include <clap/clap.h>
@@ -56,12 +57,17 @@ namespace {
 
 using nova_riff::NovaRiffShm;
 using nova_riff::floatToBits;
+using nova_riff::kDiFlagClipped;
+using nova_riff::kDiFlagDull;
+using nova_riff::kDiFlagHum;
+using nova_riff::kFlagHasAudits;
 using nova_riff::kFlagHasChart;
 using nova_riff::kFlagIsLooping;
 using nova_riff::kFlagIsPlaying;
 using nova_riff::kFlagIsRecording;
 using nova_riff::kFlagTapActive;
 using nova_riff::kNovaRiffMagic;
+using nova_riff::kNovaRiffMaxAuditBytes;
 using nova_riff::kNovaRiffMaxChartBytes;
 using nova_riff::kNovaRiffRingMask;
 using nova_riff::kNovaRiffVersion;
@@ -241,6 +247,8 @@ struct IpcParsedRequest {
   std::string cmd;
   bool has_chart_field = false;
   std::string_view chart_raw;
+  bool has_audits_field = false;
+  std::string_view audits_raw;
   bool has_track_name = false;
   std::string track_name;
 };
@@ -279,6 +287,9 @@ IpcParsedRequest parseIpcRequest(std::string_view line) {
     } else if (key == "chart") {
       req.has_chart_field = true;
       req.chart_raw = val_raw;
+    } else if (key == "overlays" || key == "audits") {
+      req.has_audits_field = true;
+      req.audits_raw = val_raw;
     } else if (key == "track_name" && !val_raw.empty() && val_raw.front() == '"') {
       size_t p = 0;
       if (parseJsonString(val_raw, p, req.track_name)) {
@@ -427,7 +438,6 @@ std::string resolveHighwayBinary() {
   const char* home = std::getenv("HOME");
   if (home && home[0] != '\0') {
     const std::string candidates[] = {
-      std::string(home) + "/Work/nova/bin/nova-riff-app",
       std::string(home) + "/.local/bin/nova-riff-app",
     };
     for (const auto& c : candidates) {
@@ -508,9 +518,15 @@ struct NovaRiffClapPlugin {
   // Off-RT state guarded by state_mutex (NEVER touched on audio thread)
   std::mutex state_mutex;
   std::string chart_json;
+  std::string audits_json;
   std::string track_name;
   std::string socket_path;
   uint64_t local_chart_seq = 0;
+  uint64_t local_audit_gen = 0;
+
+  // Strictly RT audio-thread owned live DI telemetry (zero locks, zero allocs)
+  nova_riff::LiveDiState live_di_state{};
+  std::atomic<bool> reset_di_peak_req{false};
 
   std::atomic<bool> dirty_pending{false};
 
@@ -637,6 +653,38 @@ struct NovaRiffClapPlugin {
     return even_seq;
   }
 
+  // Must be called with state_mutex locked (strictly OFF the RT audio thread).
+  uint64_t publishAuditsToShmLocked() noexcept {
+    ++local_audit_gen;
+    if (!shm) {
+      return local_audit_gen;
+    }
+
+    shm->version.store(kNovaRiffVersion, std::memory_order_relaxed);
+    shm->magic.store(kNovaRiffMagic, std::memory_order_release);
+
+    const uint64_t prev_seq = shm->audit_seq.load(std::memory_order_relaxed);
+    const uint64_t odd_seq = (prev_seq & ~1ULL) + 1ULL;
+    shm->audit_seq.store(odd_seq, std::memory_order_release);
+
+    if (!audits_json.empty() && audits_json.size() < kNovaRiffMaxAuditBytes) {
+      std::memcpy(shm->audit_json, audits_json.data(), audits_json.size());
+      shm->audit_json[audits_json.size()] = '\0';
+      shm->audit_len.store(static_cast<uint32_t>(audits_json.size()), std::memory_order_release);
+      shm->flags.fetch_or(kFlagHasAudits, std::memory_order_release);
+    } else {
+      shm->audit_json[0] = '\0';
+      shm->audit_len.store(0u, std::memory_order_release);
+      shm->flags.fetch_and(~kFlagHasAudits, std::memory_order_release);
+    }
+
+    const uint64_t next_gen = shm->audit_generation.load(std::memory_order_relaxed) + 1ULL;
+    shm->audit_generation.store(next_gen, std::memory_order_release);
+    shm->audit_seq.store(odd_seq + 1ULL, std::memory_order_release);
+    local_audit_gen = next_gen;
+    return next_gen;
+  }
+
   void startIpcServer() {
     if (ipc_running.exchange(true)) return;
 
@@ -678,6 +726,9 @@ struct NovaRiffClapPlugin {
     {
       std::lock_guard<std::mutex> lock(state_mutex);
       publishToShmLocked(/*publish_chart=*/!chart_json.empty());
+      if (!audits_json.empty()) {
+        publishAuditsToShmLocked();
+      }
     }
 
     ipc_thread = std::thread([this]() { ipcLoop(); });
@@ -721,10 +772,17 @@ struct NovaRiffClapPlugin {
       std::lock_guard<std::mutex> lock(state_mutex);
       const bool has_chart = !chart_json.empty();
       const size_t nbytes = chart_json.size();
+      const bool has_audits = !audits_json.empty();
+      const size_t abytes = audits_json.size();
+      const uint64_t agen =
+          shm ? shm->audit_generation.load(std::memory_order_acquire) : local_audit_gen;
       return std::string("{\"ok\":true,\"plugin_format\":\"clap\",\"plugin_id\":\"") +
              nova_riff_clap::kPluginId +
              "\",\"has_riff_chart\":" + (has_chart ? "true" : "false") +
              ",\"riff_chart_bytes\":" + std::to_string(nbytes) +
+             ",\"has_riff_audits\":" + (has_audits ? "true" : "false") +
+             ",\"riff_audits_bytes\":" + std::to_string(abytes) +
+             ",\"audit_generation\":" + std::to_string(agen) +
              ",\"track_name\":\"" + escapeJsonString(track_name) +
              "\",\"sock\":\"" + escapeJsonString(socket_path) + "\"}\n";
     }
@@ -815,6 +873,81 @@ struct NovaRiffClapPlugin {
       }
       return std::string("{\"ok\":true,\"track_name\":\"") + escapeJsonString(current_track) +
              "\"}\n";
+    }
+
+    if (req.cmd == "get_riff_audits") {
+      std::lock_guard<std::mutex> lock(state_mutex);
+      const bool has_audits = !audits_json.empty();
+      const uint64_t agen =
+          shm ? shm->audit_generation.load(std::memory_order_acquire) : local_audit_gen;
+      std::string payload = "[]";
+      if (has_audits) {
+        size_t p = 0;
+        skipWs(audits_json, p);
+        if (p < audits_json.size() && (audits_json[p] == '[' || audits_json[p] == '{')) {
+          payload = audits_json;
+        } else {
+          payload = "\"" + escapeJsonString(audits_json) + "\"";
+        }
+      }
+      std::string resp = "{\"ok\":true,\"has_audits\":";
+      resp += (has_audits ? "true" : "false");
+      resp += ",\"audit_generation\":" + std::to_string(agen);
+      resp += ",\"overlays\":" + payload + ",\"audits\":" + payload + "}\n";
+      return resp;
+    }
+
+    if (req.cmd == "set_riff_audits") {
+      if (!req.has_audits_field) {
+        return "{\"ok\":false,\"error\":\"missing_overlays_or_audits_field\"}\n";
+      }
+      std::string extracted;
+      if (req.audits_raw == "null") {
+        extracted.clear();
+      } else if (!req.audits_raw.empty() && req.audits_raw.front() == '"') {
+        size_t p = 0;
+        if (!parseJsonString(req.audits_raw, p, extracted)) {
+          return "{\"ok\":false,\"error\":\"invalid_audits_string\"}\n";
+        }
+      } else if (!req.audits_raw.empty() &&
+                 (req.audits_raw.front() == '[' || req.audits_raw.front() == '{')) {
+        extracted.assign(req.audits_raw.data(), req.audits_raw.size());
+      } else {
+        return "{\"ok\":false,\"error\":\"audits_must_be_array_or_object_or_string_or_null\"}\n";
+      }
+
+      if (extracted == "[]") {
+        extracted.clear();
+      }
+
+      if (extracted.size() >= kNovaRiffMaxAuditBytes) {
+        return "{\"ok\":false,\"error\":\"audits_exceed_max_65536_bytes\"}\n";
+      }
+
+      uint64_t new_gen = 0;
+      bool has_audits = false;
+      size_t abytes = 0;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        audits_json = std::move(extracted);
+        has_audits = !audits_json.empty();
+        abytes = audits_json.size();
+        new_gen = publishAuditsToShmLocked();
+      }
+
+      dirty_pending.store(true, std::memory_order_release);
+      if (host && host->request_callback) {
+        host->request_callback(host);
+      }
+
+      return std::string("{\"ok\":true,\"has_audits\":") + (has_audits ? "true" : "false") +
+             ",\"riff_audits_bytes\":" + std::to_string(abytes) +
+             ",\"audit_generation\":" + std::to_string(new_gen) + "}\n";
+    }
+
+    if (req.cmd == "reset_di_peak") {
+      reset_di_peak_req.store(true, std::memory_order_release);
+      return "{\"ok\":true}\n";
     }
 
     return "{\"ok\":false,\"error\":\"unknown_cmd\"}\n";
@@ -1007,18 +1140,23 @@ bool CLAP_ABI stateSave(const clap_plugin_t* plugin, const clap_ostream_t* strea
   if (!self || !stream) return false;
 
   std::string snapshot;
+  std::string audits_snapshot;
   {
     std::lock_guard<std::mutex> lock(self->state_mutex);
     snapshot = self->chart_json;
+    audits_snapshot = self->audits_json;
   }
 
-  if (snapshot.size() >= kNovaRiffMaxChartBytes) {
+  if (snapshot.size() >= kNovaRiffMaxChartBytes ||
+      audits_snapshot.size() >= kNovaRiffMaxAuditBytes) {
     return false;
   }
 
+  // Keep NVRC v1 bit-identical when no audits are present; emit NVRC v2 when audits exist
+  const bool has_audits = !audits_snapshot.empty();
   uint8_t header[9];
   std::memcpy(header, nova_riff_clap::kStateMagic, 4);
-  header[4] = nova_riff_clap::kStateVersion;
+  header[4] = has_audits ? nova_riff_clap::kStateVersionV2 : nova_riff_clap::kStateVersion;
   writeU32LE(&header[5], static_cast<uint32_t>(snapshot.size()));
 
   if (!writeAllStream(stream, header, sizeof(header))) {
@@ -1026,6 +1164,16 @@ bool CLAP_ABI stateSave(const clap_plugin_t* plugin, const clap_ostream_t* strea
   }
   if (!snapshot.empty()) {
     if (!writeAllStream(stream, snapshot.data(), snapshot.size())) {
+      return false;
+    }
+  }
+  if (has_audits) {
+    uint8_t alen_buf[4];
+    writeU32LE(alen_buf, static_cast<uint32_t>(audits_snapshot.size()));
+    if (!writeAllStream(stream, alen_buf, sizeof(alen_buf))) {
+      return false;
+    }
+    if (!writeAllStream(stream, audits_snapshot.data(), audits_snapshot.size())) {
       return false;
     }
   }
@@ -1043,7 +1191,8 @@ bool CLAP_ABI stateLoad(const clap_plugin_t* plugin, const clap_istream_t* strea
   if (std::memcmp(header, nova_riff_clap::kStateMagic, 4) != 0) {
     return false;
   }
-  if (header[4] != nova_riff_clap::kStateVersion) {
+  const uint8_t ver = header[4];
+  if (ver != nova_riff_clap::kStateVersion && ver != nova_riff_clap::kStateVersionV2) {
     return false;
   }
   const uint32_t byte_len = readU32LE(&header[5]);
@@ -1059,10 +1208,30 @@ bool CLAP_ABI stateLoad(const clap_plugin_t* plugin, const clap_istream_t* strea
     }
   }
 
+  std::string loaded_audits;
+  if (ver == nova_riff_clap::kStateVersionV2) {
+    uint8_t alen_buf[4];
+    if (!readExactStream(stream, alen_buf, sizeof(alen_buf))) {
+      return false;
+    }
+    const uint32_t audit_len = readU32LE(alen_buf);
+    if (audit_len >= kNovaRiffMaxAuditBytes) {
+      return false;
+    }
+    if (audit_len > 0) {
+      loaded_audits.resize(audit_len);
+      if (!readExactStream(stream, loaded_audits.data(), audit_len)) {
+        return false;
+      }
+    }
+  }
+
   {
     std::lock_guard<std::mutex> lock(self->state_mutex);
     self->chart_json = std::move(loaded);
+    self->audits_json = std::move(loaded_audits);
     self->publishToShmLocked(/*publish_chart=*/true);
+    self->publishAuditsToShmLocked();
   }
   return true;
 }
@@ -1241,11 +1410,16 @@ bool CLAP_ABI pluginActivate(const clap_plugin_t* plugin,
   self->sample_rate = static_cast<uint32_t>(std::lround(sample_rate));
   self->max_frames = max_frames_count;
   self->running_sample_pos = 0;
+  nova_riff::reset_live_di_state(self->live_di_state, sample_rate);
 
   if (NovaRiffShm* shm = self->shm) {
     shm->sample_rate.store(self->sample_rate, std::memory_order_relaxed);
     shm->block_size.store(max_frames_count, std::memory_order_relaxed);
     shm->writer_pid.store(self->pid, std::memory_order_relaxed);
+    shm->di_peak_hold_dbfs.store(-120.0f, std::memory_order_relaxed);
+    shm->di_hum_db.store(-120.0f, std::memory_order_relaxed);
+    shm->di_clipped_count.store(0u, std::memory_order_relaxed);
+    shm->di_flags.store(0u, std::memory_order_relaxed);
     shm->flags.fetch_or(kFlagTapActive, std::memory_order_release);
   }
   return true;
@@ -1278,6 +1452,7 @@ void CLAP_ABI pluginStopProcessing(const clap_plugin_t* plugin) {
 void CLAP_ABI pluginReset(const clap_plugin_t* plugin) {
   if (auto* self = asSelf(plugin)) {
     self->running_sample_pos = 0;
+    nova_riff::reset_live_di_state(self->live_di_state, static_cast<double>(self->sample_rate));
   }
 }
 
@@ -1353,6 +1528,42 @@ clap_process_status CLAP_ABI pluginProcess(const clap_plugin_t* plugin,
       }
       shm->write_count.store(w + frames, std::memory_order_release);
       shm->input_peak_bits.store(floatToBits(peak), std::memory_order_relaxed);
+
+      // Lock-free zero-alloc live DI telemetry (peak hold, 60 Hz hum, clip counter, dull-DI flag)
+      if (self->reset_di_peak_req.exchange(false, std::memory_order_acq_rel)) {
+        nova_riff::reset_live_di_peak(self->live_di_state);
+      }
+      nova_riff::LiveDiFrameMetrics live_di{};
+      if (has_in && process->audio_inputs[0].channel_count > 0 &&
+          process->audio_inputs[0].data32 && process->audio_inputs[0].data32[0] &&
+          (process->audio_inputs[0].constant_mask & 1ULL) == 0ULL) {
+        live_di = nova_riff::analyze_live_di_frame(process->audio_inputs[0].data32[0],
+                                                   frames,
+                                                   static_cast<int>(self->sample_rate),
+                                                   self->live_di_state);
+      } else {
+        float tmp_chunk[256];
+        uint32_t offset = 0;
+        while (offset < frames) {
+          const uint32_t n = std::min<uint32_t>(256u, frames - offset);
+          for (uint32_t i = 0; i < n; ++i) {
+            tmp_chunk[i] = shm->di_ring[(w + offset + i) & kNovaRiffRingMask];
+          }
+          live_di = nova_riff::analyze_live_di_frame(tmp_chunk,
+                                                     n,
+                                                     static_cast<int>(self->sample_rate),
+                                                     self->live_di_state);
+          offset += n;
+        }
+      }
+      shm->di_peak_hold_dbfs.store(live_di.peak_hold_dbfs, std::memory_order_relaxed);
+      shm->di_hum_db.store(live_di.hum_60hz_db, std::memory_order_relaxed);
+      shm->di_clipped_count.store(live_di.clipped_count, std::memory_order_relaxed);
+      uint32_t dflags = 0u;
+      if (live_di.dull_di_flag) dflags |= kDiFlagDull;
+      if (live_di.clipped_count > 0u) dflags |= kDiFlagClipped;
+      if (live_di.hum_60hz_db > -48.0f) dflags |= kDiFlagHum;
+      shm->di_flags.store(dflags, std::memory_order_relaxed);
     }
 
     uint32_t audio_flags = kFlagTapActive;

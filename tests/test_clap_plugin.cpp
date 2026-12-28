@@ -1,7 +1,7 @@
 /*
  * MIT License
  *
- * Copyright (c) 2026 Caleb Hattingh
+ * Copyright (c) 2026 calebhat
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -51,14 +51,17 @@ namespace {
 
 using nova_riff::NovaRiffShm;
 using nova_riff::bitsToFloat;
+using nova_riff::kFlagHasAudits;
 using nova_riff::kFlagHasChart;
 using nova_riff::kFlagIsLooping;
 using nova_riff::kFlagIsPlaying;
 using nova_riff::kFlagTapActive;
 using nova_riff::kNovaRiffMagic;
+using nova_riff::kNovaRiffMaxAuditBytes;
 using nova_riff::kNovaRiffMaxChartBytes;
 using nova_riff::kNovaRiffRingMask;
 using nova_riff::kNovaRiffVersion;
+using nova_riff::readAuditJson;
 
 #define REQUIRE_TRUE(cond, msg)                                                           \
   do {                                                                                    \
@@ -253,15 +256,18 @@ NovaRiffShm* openShmReadWrite(const char* shm_name) {
 } // namespace
 
 int main(int argc, char** argv) {
-  // 0. Frozen Contract 1 static/runtime layout verification
-  REQUIRE_TRUE(sizeof(NovaRiffShm) == 1311104u, "sizeof(NovaRiffShm) must be 1311104");
+  // 0. Frozen Contract 1 static/runtime layout verification (+ audit tail extension)
+  REQUIRE_TRUE(sizeof(NovaRiffShm) == 1376640u, "sizeof(NovaRiffShm) must be 1376640");
   REQUIRE_TRUE(offsetof(NovaRiffShm, magic) == 0u, "offsetof magic");
   REQUIRE_TRUE(offsetof(NovaRiffShm, flags) == 64u, "offsetof flags");
+  REQUIRE_TRUE(offsetof(NovaRiffShm, di_peak_hold_dbfs) == 92u, "offsetof di_peak_hold_dbfs");
+  REQUIRE_TRUE(offsetof(NovaRiffShm, audit_generation) == 112u, "offsetof audit_generation");
   REQUIRE_TRUE(offsetof(NovaRiffShm, chart_seq) == 128u, "offsetof chart_seq");
   REQUIRE_TRUE(offsetof(NovaRiffShm, ipc_sock_path) == 144u, "offsetof ipc_sock_path");
   REQUIRE_TRUE(offsetof(NovaRiffShm, track_name) == 256u, "offsetof track_name");
   REQUIRE_TRUE(offsetof(NovaRiffShm, di_ring) == 384u, "offsetof di_ring");
   REQUIRE_TRUE(offsetof(NovaRiffShm, chart_json) == 1048960u, "offsetof chart_json");
+  REQUIRE_TRUE(offsetof(NovaRiffShm, audit_json) == 1311104u, "offsetof audit_json");
 
   const std::string clap_path = locateClapBinary(argc, argv);
   REQUIRE_TRUE(!clap_path.empty(), "Could not locate built NOVARiff.clap binary");
@@ -644,6 +650,103 @@ int main(int argc, char** argv) {
                    get_resp_2.find("\"has_chart\":true") != std::string::npos &&
                    get_resp_2.find(sample_chart) != std::string::npos,
                "plugin2 get_riff_chart did not match restored state");
+
+  // -------------------------------------------------------------------------
+  // Test 4b: set_riff_audits / get_riff_audits IPC + SHM audit_json + NVRC v2
+  //          state persistence alongside nova.riff.chart.v1 + live DI telemetry
+  // -------------------------------------------------------------------------
+  const std::string sample_audits =
+      "[{\"bar_index\":0,\"start_beat\":32.0,\"end_beat\":36.0,\"verdict\":\"KEEP\","
+      "\"technique_score\":94.5,\"di_score\":98.0,\"short_cue\":\"Tight palm mute\","
+      "\"amp_rig_hint\":\"guitar_cheerleader_punk\",\"di_flag\":\"OK\"},"
+      "{\"bar_index\":1,\"start_beat\":36.0,\"end_beat\":40.0,\"verdict\":\"TIGHTEN\","
+      "\"technique_score\":71.0,\"di_score\":92.0,\"short_cue\":\"Lighter grip (+17c sharp)\","
+      "\"amp_rig_hint\":\"guitar_cheerleader_punk\",\"di_flag\":\"OK\"}]";
+
+  const uint64_t gen_before_audits = shm->audit_generation.load(std::memory_order_acquire);
+  const std::string set_aud_resp = sendIpcCommand(
+      sock_path_2, "{\"cmd\":\"set_riff_audits\",\"overlays\":" + sample_audits + "}");
+  REQUIRE_TRUE(set_aud_resp.find("\"ok\":true") != std::string::npos &&
+                   set_aud_resp.find("\"has_audits\":true") != std::string::npos,
+               "set_riff_audits failed: " + set_aud_resp);
+
+  const uint64_t gen_after_audits = shm->audit_generation.load(std::memory_order_acquire);
+  REQUIRE_TRUE(gen_after_audits > gen_before_audits, "SHM audit_generation did not advance");
+  REQUIRE_TRUE((shm->flags.load(std::memory_order_acquire) & kFlagHasAudits) != 0u,
+               "SHM kFlagHasAudits missing after set_riff_audits");
+  std::string shm_audits;
+  uint64_t read_gen = 0;
+  REQUIRE_TRUE(readAuditJson(shm, shm_audits, &read_gen) && shm_audits == sample_audits &&
+                   read_gen == gen_after_audits,
+               "SHM readAuditJson mismatch after set_riff_audits");
+
+  const std::string get_aud_resp = sendIpcCommand(sock_path_2, "{\"cmd\":\"get_riff_audits\"}");
+  REQUIRE_TRUE(get_aud_resp.find("\"ok\":true") != std::string::npos &&
+                   get_aud_resp.find("\"has_audits\":true") != std::string::npos &&
+                   get_aud_resp.find(sample_audits) != std::string::npos,
+               "get_riff_audits mismatch: " + get_aud_resp);
+
+  // Save NVRC v2 state (chart + audits), scrub SHM, load into plugin3 & verify both restore!
+  ChunkedMemoryStream v2_stream;
+  clap_ostream_t v2_ostream{};
+  v2_ostream.ctx = &v2_stream;
+  v2_ostream.write = ChunkedMemoryStream::writeCb;
+  REQUIRE_TRUE(ext_state_2->save(plugin2, &v2_ostream), "NVRC v2 stateSave failed");
+  REQUIRE_TRUE(v2_stream.buffer.size() == 9u + sample_chart.size() + 4u + sample_audits.size() &&
+                   v2_stream.buffer[4] == 2u,
+               "NVRC v2 header/size mismatch");
+
+  // Live DI telemetry check in plugin2 process() (clipping + peak hold!)
+  REQUIRE_TRUE(plugin2->activate(plugin2, 48000.0, 1, 256), "plugin2 activate failed");
+  REQUIRE_TRUE(plugin2->start_processing(plugin2), "plugin2 start_processing failed");
+  std::vector<float> hot_l(256, 0.998f);
+  std::vector<float> hot_r(256, 0.0f);
+  std::vector<float> hot_out_l(256, 0.0f);
+  std::vector<float> hot_out_r(256, 0.0f);
+  float* hot_in_p[2] = {hot_l.data(), hot_r.data()};
+  float* hot_out_p[2] = {hot_out_l.data(), hot_out_r.data()};
+  clap_audio_buffer_t hot_in{};
+  hot_in.data32 = hot_in_p;
+  hot_in.channel_count = 2;
+  clap_audio_buffer_t hot_out{};
+  hot_out.data32 = hot_out_p;
+  hot_out.channel_count = 2;
+  clap_process_t hot_proc{};
+  hot_proc.steady_time = 256000;
+  hot_proc.frames_count = 256;
+  hot_proc.transport = &transport;
+  hot_proc.audio_inputs = &hot_in;
+  hot_proc.audio_outputs = &hot_out;
+  hot_proc.audio_inputs_count = 1;
+  hot_proc.audio_outputs_count = 1;
+  REQUIRE_TRUE(plugin2->process(plugin2, &hot_proc) == CLAP_PROCESS_CONTINUE, "hot process failed");
+  REQUIRE_TRUE(shm->di_clipped_count.load(std::memory_order_relaxed) == 256u &&
+                   shm->di_peak_hold_dbfs.load(std::memory_order_relaxed) > -0.1f,
+               "SHM live DI telemetry did not record clipped peak hold");
+  plugin2->stop_processing(plugin2);
+  plugin2->deactivate(plugin2);
+
+  // Scrub SHM & verify plugin3 restores both chart and audits from NVRC v2 state!
+  std::memset(shm->chart_json, 0, 256);
+  std::memset(shm->audit_json, 0, 256);
+  shm->flags.fetch_and(~(kFlagHasChart | kFlagHasAudits), std::memory_order_release);
+
+  MockHostContext host_ctx_3;
+  const clap_plugin_t* plugin3 =
+      factory->create_plugin(factory, &host_ctx_3.host, "io.github.calebhat.nova-riff");
+  REQUIRE_TRUE(plugin3 != nullptr && plugin3->init(plugin3), "plugin3 create/init failed");
+  const auto* ext_state_3 =
+      static_cast<const clap_plugin_state_t*>(plugin3->get_extension(plugin3, CLAP_EXT_STATE));
+  clap_istream_t v2_istream{};
+  v2_istream.ctx = &v2_stream;
+  v2_istream.read = ChunkedMemoryStream::readCb;
+  REQUIRE_TRUE(ext_state_3->load(plugin3, &v2_istream), "NVRC v2 stateLoad failed");
+  std::string restored_audits;
+  REQUIRE_TRUE(readAuditJson(shm, restored_audits) && restored_audits == sample_audits,
+               "NVRC v2 stateLoad did not restore SHM audit_json");
+  REQUIRE_TRUE(std::memcmp(shm->chart_json, sample_chart.data(), sample_chart.size()) == 0,
+               "NVRC v2 stateLoad did not restore SHM chart_json");
+  plugin3->destroy(plugin3);
 
   // -------------------------------------------------------------------------
   // Test 5: Optional floating clap_plugin_gui_t launcher (NOVA_RIFF_APP_BIN)

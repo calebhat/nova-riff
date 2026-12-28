@@ -28,6 +28,7 @@ add_library(nova_riff_dsp STATIC
   src/dsp/dsp_engine.cpp
   src/dsp/chord_verifier.cpp
   src/dsp/loop_comper.cpp
+  src/dsp/riff_auditor.cpp
   src/dsp/stem_stretcher.cpp
   src/dsp/latency_calibrator.cpp
 )

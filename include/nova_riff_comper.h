@@ -1,7 +1,7 @@
 /*
  * MIT License
  *
- * Copyright (c) 2026 Caleb Hattingh / NOVA Open Studio
+ * Copyright (c) 2026 calebhat / NOVA Open Studio
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -24,6 +24,8 @@
 
 #pragma once
 
+#include "nova_riff_audit.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +46,7 @@ struct LoopCompConfig {
   double ppq_loop_start = 0.0;
   double ppq_loop_end = 16.0;
   uint32_t beats_per_bar = 4;
+  bool is_bass = false;
 
   float splice_search_ms = 12.0f;         // +-12 ms phase-correlated zero-crossing search
   float crossfade_ms = 15.0f;             // 15 ms equal-power (sin/cos) crossfade
@@ -131,8 +134,27 @@ public:
 
   BarTakeMetrics getBarMetrics(size_t pass_index, size_t bar_index) const noexcept;
 
+  // Per-pass star/trash curation, automatic technique audit & external overlay merge
+  void set_take_starred(int pass_idx, bool v) noexcept;
+  void set_take_trashed(int pass_idx, bool v) noexcept;
+  bool is_take_starred(int pass_idx) const noexcept;
+  bool is_take_trashed(int pass_idx) const noexcept;
+
+  // Merges external bin/nova-audit-riff --push-overlay per-bar audits onto comper & highway
+  void apply_external_audits(const std::vector<RiffBarAudit>& audits);
+  void clear_external_audits();
+  std::vector<RiffBarAudit> get_external_audits() const;
+
+  // Off-RT audit accessors & deterministic finalizers
+  bool has_take_audit(int pass_idx) const noexcept;
+  RiffTakeAudit get_take_audit(int pass_idx) const;
+  std::vector<RiffBarAudit> get_effective_bar_audits() const;
+  void finalize_pass_audit(int pass_idx);
+  void wait_for_pending_audits();
+
   // Selects winning pass per bar (0.45*pitch_chord + 0.35*pocket + 0.12*snr + 0.08*continuity,
-  // preferring unclipped takes).
+  // skipping trashed takes, boosting starred takes +0.08, and penalizing clipped / rest-bleed /
+  // sharp-fretting / buzz bars).
   std::array<uint8_t, kMaxCompBars> selectWinningPasses(
       std::array<float, kMaxCompBars>* out_bar_scores_pct = nullptr) const noexcept;
 

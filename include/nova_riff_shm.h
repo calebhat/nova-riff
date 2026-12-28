@@ -1,7 +1,7 @@
 /*
  * MIT License
  *
- * Copyright (c) 2026 Caleb Hattingh / NOVA Open Studio
+ * Copyright (c) 2026 calebhat / NOVA Open Studio
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -50,6 +50,7 @@ inline constexpr uint32_t kNovaRiffVersion = 2u;
 inline constexpr uint32_t kNovaRiffRingSamples = 262144u;
 inline constexpr uint32_t kNovaRiffRingMask = 0x3FFFFu;
 inline constexpr uint32_t kNovaRiffMaxChartBytes = 262144u;
+inline constexpr uint32_t kNovaRiffMaxAuditBytes = 65536u;
 inline constexpr int64_t kNovaRiffStaleNs = 250000000LL; // 250 ms
 
 inline constexpr uint32_t kFlagIsPlaying = 1u << 0;
@@ -57,6 +58,11 @@ inline constexpr uint32_t kFlagIsLooping = 1u << 1;
 inline constexpr uint32_t kFlagIsRecording = 1u << 2;
 inline constexpr uint32_t kFlagTapActive = 1u << 3;
 inline constexpr uint32_t kFlagHasChart = 1u << 4;
+inline constexpr uint32_t kFlagHasAudits = 1u << 5;
+
+inline constexpr uint32_t kDiFlagDull = 1u << 0;
+inline constexpr uint32_t kDiFlagClipped = 1u << 1;
+inline constexpr uint32_t kDiFlagHum = 1u << 2;
 
 struct NovaRiffShm {
   // --- Cache Line 0 (alignas(64), 64 bytes) ---
@@ -77,7 +83,13 @@ struct NovaRiffShm {
   std::atomic<uint32_t> writer_pid;
   std::atomic<uint64_t> write_count;
   std::atomic<uint32_t> input_peak_bits;
-  uint32_t pad1[7];
+  std::atomic<float> di_peak_hold_dbfs;
+  std::atomic<float> di_hum_db;
+  std::atomic<uint32_t> di_clipped_count;
+  std::atomic<uint32_t> di_flags;
+  std::atomic<uint32_t> audit_len;
+  std::atomic<uint64_t> audit_generation;
+  std::atomic<uint64_t> audit_seq;
 
   // --- Cache Lines 2..5 (alignas(64), 256 bytes) ---
   alignas(64) std::atomic<uint64_t> chart_seq;
@@ -91,16 +103,23 @@ struct NovaRiffShm {
 
   // --- Embedded Chart (262,144 bytes) ---
   char chart_json[kNovaRiffMaxChartBytes];
+
+  // --- Embedded Technique Audits (65,536 bytes) ---
+  char audit_json[kNovaRiffMaxAuditBytes];
 };
 
+static_assert(std::atomic<float>::is_always_lock_free, "std::atomic<float> must be lock-free");
 static_assert(offsetof(NovaRiffShm, magic) == 0, "magic offset must be 0");
 static_assert(offsetof(NovaRiffShm, flags) == 64, "flags offset must be 64");
+static_assert(offsetof(NovaRiffShm, di_peak_hold_dbfs) == 92, "di_peak_hold_dbfs offset must be 92");
+static_assert(offsetof(NovaRiffShm, audit_generation) == 112, "audit_generation offset must be 112");
 static_assert(offsetof(NovaRiffShm, chart_seq) == 128, "chart_seq offset must be 128");
 static_assert(offsetof(NovaRiffShm, ipc_sock_path) == 144, "ipc_sock_path offset must be 144");
 static_assert(offsetof(NovaRiffShm, track_name) == 256, "track_name offset must be 256");
 static_assert(offsetof(NovaRiffShm, di_ring) == 384, "di_ring offset must be 384");
 static_assert(offsetof(NovaRiffShm, chart_json) == 1048960, "chart_json offset must be 1048960");
-static_assert(sizeof(NovaRiffShm) == 1311104, "NovaRiffShm must be exactly 1311104 bytes");
+static_assert(offsetof(NovaRiffShm, audit_json) == 1311104, "audit_json offset must be 1311104");
+static_assert(sizeof(NovaRiffShm) == 1376640, "NovaRiffShm must be exactly 1376640 bytes");
 
 inline uint32_t floatToBits(float f) noexcept {
   uint32_t bits = 0;
@@ -136,6 +155,11 @@ struct TransportSnapshot {
   uint32_t writer_pid = 0;
   uint64_t write_count = 0;
   float input_peak = 0.0f;
+  float di_peak_hold_dbfs = -120.0f;
+  float di_hum_db = -120.0f;
+  uint32_t di_clipped_count = 0;
+  uint32_t di_flags = 0;
+  uint64_t audit_generation = 0;
   double interpolated_ppq = 0.0;
 
   bool isPlaying() const noexcept { return (flags & kFlagIsPlaying) != 0; }
@@ -143,6 +167,9 @@ struct TransportSnapshot {
   bool isRecording() const noexcept { return (flags & kFlagIsRecording) != 0; }
   bool isTapActive() const noexcept { return (flags & kFlagTapActive) != 0; }
   bool hasChart() const noexcept { return (flags & kFlagHasChart) != 0; }
+  bool hasAudits() const noexcept { return (flags & kFlagHasAudits) != 0; }
+  bool isDiDull() const noexcept { return (di_flags & kDiFlagDull) != 0; }
+  bool isDiHum() const noexcept { return (di_flags & kDiFlagHum) != 0; }
 };
 
 inline const NovaRiffShm* openRiffShmReadOnly(const char* shm_path = kNovaRiffShmPath) noexcept {
@@ -220,6 +247,11 @@ inline bool readTransportSnapshot(const NovaRiffShm* shm,
       out.writer_pid = shm->writer_pid.load(std::memory_order_relaxed);
       out.write_count = shm->write_count.load(std::memory_order_acquire);
       out.input_peak = bitsToFloat(shm->input_peak_bits.load(std::memory_order_relaxed));
+      out.di_peak_hold_dbfs = shm->di_peak_hold_dbfs.load(std::memory_order_relaxed);
+      out.di_hum_db = shm->di_hum_db.load(std::memory_order_relaxed);
+      out.di_clipped_count = shm->di_clipped_count.load(std::memory_order_relaxed);
+      out.di_flags = shm->di_flags.load(std::memory_order_relaxed);
+      out.audit_generation = shm->audit_generation.load(std::memory_order_acquire);
 
       const int64_t now_ns = nowMonotonicNs();
       const int64_t age_ns = (now_ns >= updated_ns) ? (now_ns - updated_ns) : 0;
@@ -355,6 +387,50 @@ inline bool readChartJson(const NovaRiffShm* shm,
       }
       if (out_track_name) {
         *out_track_name = track_buf;
+      }
+      return true;
+    }
+  }
+  out_json.clear();
+  return false;
+}
+
+inline bool readAuditJson(const NovaRiffShm* shm,
+                          std::string& out_json,
+                          uint64_t* out_audit_gen = nullptr,
+                          int max_retries = 8) {
+  out_json.clear();
+  if (!shm) {
+    return false;
+  }
+  if (shm->magic.load(std::memory_order_acquire) != kNovaRiffMagic ||
+      shm->version.load(std::memory_order_acquire) != kNovaRiffVersion) {
+    return false;
+  }
+  if ((shm->flags.load(std::memory_order_acquire) & kFlagHasAudits) == 0u) {
+    if (out_audit_gen) {
+      *out_audit_gen = shm->audit_generation.load(std::memory_order_acquire);
+    }
+    return false;
+  }
+
+  for (int attempt = 0; attempt < max_retries; ++attempt) {
+    const uint64_t a1 = shm->audit_seq.load(std::memory_order_acquire);
+    if (a1 == 0u || (a1 & 1u) != 0u) {
+      continue;
+    }
+    const uint32_t len = shm->audit_len.load(std::memory_order_acquire);
+    if (len == 0u || len >= kNovaRiffMaxAuditBytes) {
+      return false;
+    }
+    out_json.assign(shm->audit_json, static_cast<size_t>(len));
+    const uint64_t gen = shm->audit_generation.load(std::memory_order_acquire);
+
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t a2 = shm->audit_seq.load(std::memory_order_acquire);
+    if (a1 == a2 && (a2 & 1u) == 0u) {
+      if (out_audit_gen) {
+        *out_audit_gen = gen;
       }
       return true;
     }
