@@ -7,9 +7,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sstream>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -138,21 +141,124 @@ std::string resolveNovaRiffCliPath() {
     return "nova-riff";
 }
 
+std::string trimWhitespace(const std::string& s) {
+    size_t start = s.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return {};
+    size_t end = s.find_last_not_of(" \t\r\n");
+    return s.substr(start, end - start + 1);
+}
+
+std::string resolveBridgeToken(const std::string& override_tok) {
+    if (!override_tok.empty()) return override_tok;
+    if (const char* env_tok = std::getenv("AGENT_BRIDGE_FOR_BITWIG_TOKEN"); env_tok && env_tok[0]) {
+        std::string t = trimWhitespace(env_tok);
+        if (!t.empty()) return t;
+    }
+    const char* home = std::getenv("HOME");
+    if (!home || !home[0]) return {};
+    const std::string candidates[2] = {
+        std::string(home) + "/.config/agent-bridge-for-bitwig/bridge-token",
+        std::string(home) + "/.local/share/agent-bridge-for-bitwig/bridge-token",
+    };
+    for (const auto& path : candidates) {
+        std::ifstream in(path);
+        if (!in.is_open()) continue;
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        std::string t = trimWhitespace(ss.str());
+        if (!t.empty()) return t;
+    }
+    return {};
+}
+
+bool udpBridgeRequest(int fd,
+                      const struct sockaddr_in& target,
+                      uint16_t reply_port,
+                      const std::string& token,
+                      const std::string& req_id,
+                      const std::string& method,
+                      const JsonValue& params,
+                      JsonValue& out_payload,
+                      int timeout_ms) {
+    JsonValue pkt = JsonValue::makeObject();
+    pkt.set("protocol", JsonValue::makeString("agent-bridge-for-bitwig/1"));
+    pkt.set("token", JsonValue::makeString(token));
+    pkt.set("id", JsonValue::makeString(req_id));
+    pkt.set("method", JsonValue::makeString(method));
+    pkt.set("params", params);
+    pkt.set("replyPort", JsonValue::makeInt(static_cast<int>(reply_port)));
+    pkt.set("timeoutMs", JsonValue::makeInt(std::clamp(timeout_ms, 50, 5000)));
+
+    std::string wire = pkt.dump(false);
+    ssize_t sent = sendto(fd, wire.data(), wire.size(), 0,
+                          reinterpret_cast<const struct sockaddr*>(&target), sizeof(target));
+    if (sent != static_cast<ssize_t>(wire.size())) {
+        return false;
+    }
+
+    char buf[65536];
+    for (int tries = 0; tries < 8; ++tries) {
+        struct pollfd pfd {};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        if (poll(&pfd, 1, timeout_ms) <= 0) {
+            return false;
+        }
+        ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
+        if (n <= 0) return false;
+        buf[n] = '\0';
+
+        JsonValue doc;
+        if (!JsonValue::parse(std::string_view(buf, static_cast<size_t>(n)), doc, nullptr) || !doc.isObject()) {
+            continue;
+        }
+        const auto* proto = doc.find("protocol");
+        const auto* id = doc.find("id");
+        if (!proto || proto->asString("") != "agent-bridge-for-bitwig/1") continue;
+        if (!id || id->asString("") != req_id) continue;
+        const auto* ok = doc.find("ok");
+        if (!ok || !ok->asBool(false)) return false;
+        if (const auto* pl = doc.find("payload"); pl && pl->isObject()) {
+            out_payload = *pl;
+        } else {
+            out_payload = JsonValue::makeObject();
+        }
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 BitwigRpcClient::BitwigRpcClient(std::string host, int port)
     : host_(std::move(host)), port_(port) {
     if (port_ == 61172) {
+        if (const char* env_host = std::getenv("BITWIG_AGENT_HOST"); env_host && env_host[0]) {
+            host_ = env_host;
+        }
         if (const char* env_port = std::getenv("BITWIG_AGENT_PORT"); env_port && env_port[0]) {
             int p = std::atoi(env_port);
             if (p >= 1 && p <= 65535) port_ = p;
         }
+    }
+    if (const char* uhost = std::getenv("AGENT_BRIDGE_FOR_BITWIG_HOST"); uhost && uhost[0]) {
+        udp_host_ = uhost;
+    }
+    if (const char* uport = std::getenv("AGENT_BRIDGE_FOR_BITWIG_PORT"); uport && uport[0]) {
+        int p = std::atoi(uport);
+        if (p >= 1 && p <= 65535) udp_port_ = p;
     }
 }
 
 void BitwigRpcClient::setEndpoint(std::string host, int port) {
     host_ = std::move(host);
     port_ = port;
+}
+
+void BitwigRpcClient::setUdpEndpoint(std::string host, int port, std::string token_override) {
+    udp_host_ = std::move(host);
+    udp_port_ = port;
+    udp_token_override_ = std::move(token_override);
 }
 
 bool BitwigRpcClient::sendRpc(const std::string& method,
@@ -198,7 +304,7 @@ bool BitwigRpcClient::sendRpc(const std::string& method,
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0 || so_err != 0) {
             if (err) *err = "Bitwig bridge refused connection";
             close(fd);
-            return -1;
+            return false;
         }
     }
 
@@ -280,6 +386,148 @@ bool BitwigRpcClient::setPlaying(bool playing, std::string* err) const {
     params.set("playing", JsonValue::makeBool(playing));
     JsonValue reply;
     return sendRpc("transport.set", params, reply, 1500, err);
+}
+
+bool BitwigRpcClient::tryUdpTogglePlaying(bool* out_new_playing, int timeout_ms, std::string* err) const {
+    if (udp_port_ < 1 || udp_port_ > 65535) {
+        if (err) *err = "UDP bridge disabled";
+        return false;
+    }
+    const std::string token = resolveBridgeToken(udp_token_override_);
+    if (token.empty()) {
+        if (err) *err = "Agent Bridge UDP token unavailable";
+        return false;
+    }
+
+    struct sockaddr_in target {};
+    target.sin_family = AF_INET;
+    target.sin_port = htons(static_cast<uint16_t>(udp_port_));
+    if (inet_pton(AF_INET, udp_host_.c_str(), &target.sin_addr) != 1) {
+        if (err) *err = "invalid Agent Bridge UDP host";
+        return false;
+    }
+
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        if (err) *err = "socket(AF_INET, SOCK_DGRAM) failed";
+        return false;
+    }
+
+    struct sockaddr_in local_addr {};
+    local_addr.sin_family = AF_INET;
+    local_addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &local_addr.sin_addr);
+    if (bind(fd, reinterpret_cast<struct sockaddr*>(&local_addr), sizeof(local_addr)) < 0) {
+        close(fd);
+        if (err) *err = "UDP bind failed";
+        return false;
+    }
+    socklen_t addr_len = sizeof(local_addr);
+    if (getsockname(fd, reinterpret_cast<struct sockaddr*>(&local_addr), &addr_len) < 0) {
+        close(fd);
+        if (err) *err = "UDP getsockname failed";
+        return false;
+    }
+    const uint16_t reply_port = ntohs(local_addr.sin_port);
+    const uint64_t seq = gRpcReqSeq.fetch_add(1, std::memory_order_relaxed);
+
+    JsonValue status_payload;
+    if (!udpBridgeRequest(fd, target, reply_port, token,
+                          "nova-riff-sp-" + std::to_string(seq) + "-1",
+                          "status", JsonValue::makeObject(), status_payload, timeout_ms)) {
+        close(fd);
+        if (err) *err = "Agent Bridge UDP status unreachable";
+        return false;
+    }
+
+    bool playing = false;
+    if (const auto* tr = status_payload.find("transport"); tr && tr->isObject()) {
+        if (const auto* pl = tr->find("playing")) {
+            playing = pl->asBool(false);
+        }
+    }
+
+    const bool next_playing = !playing;
+    JsonValue set_params = JsonValue::makeObject();
+    set_params.set("playback", JsonValue::makeString(next_playing ? "play" : "stop"));
+    JsonValue ack_payload;
+    bool ok = udpBridgeRequest(fd, target, reply_port, token,
+                               "nova-riff-sp-" + std::to_string(seq) + "-2",
+                               "transport", set_params, ack_payload, timeout_ms);
+    close(fd);
+    if (ok && out_new_playing) {
+        *out_new_playing = next_playing;
+    }
+    return ok;
+}
+
+bool BitwigRpcClient::togglePlaying(bool* out_new_playing, int timeout_ms, std::string* err) const {
+    if (!checkMutationAllowed(err)) return false;
+
+    // 1. Primary path: Bitwig native agent NDJSON TCP (:61172)
+    TransportStatus st = getTransport(timeout_ms);
+    if (st.ok) {
+        const bool next_playing = !st.playing;
+        JsonValue params = JsonValue::makeObject();
+        params.set("playing", JsonValue::makeBool(next_playing));
+        JsonValue reply;
+        if (sendRpc("transport.set", params, reply, std::max(timeout_ms, 400), err)) {
+            if (out_new_playing) *out_new_playing = next_playing;
+            return true;
+        }
+    }
+
+    // 2. Fallback path: Agent Bridge for Bitwig UDP (:50701)
+    return tryUdpTogglePlaying(out_new_playing, timeout_ms, err);
+}
+
+HostTransportSyncResult syncHostTransportToHud(HostTransportSyncState& state,
+                                               bool shm_fresh,
+                                               bool snap_playing,
+                                               bool current_hud_playing) noexcept {
+    HostTransportSyncResult res{};
+    if (shm_fresh) {
+        const bool falling_edge = state.prev_host_playing && !snap_playing;
+        res.stop_triggered = falling_edge;
+        res.host_connected = true;
+        res.is_playing = snap_playing;
+        state.prev_shm_fresh = true;
+        state.prev_host_playing = snap_playing;
+        return res;
+    }
+
+    // SHM just transitioned from active -> stale/stopped (e.g. Bitwig suspended plugin or stopped engine):
+    // immediately halt local playback so NOVA Riff NEVER continues running on standalone clock behind a stopped DAW!
+    if (state.prev_shm_fresh) {
+        res.stop_triggered = state.prev_host_playing || current_hud_playing;
+        res.host_connected = false;
+        res.is_playing = false;
+        state.prev_shm_fresh = false;
+        state.prev_host_playing = false;
+        return res;
+    }
+
+    // Pure offline standalone mode (never synced to an active SHM tap)
+    res.stop_triggered = false;
+    res.host_connected = false;
+    res.is_playing = current_hud_playing;
+    return res;
+}
+
+SpacebarToggleOutcome handleSpacebarPlayPause(const BitwigRpcClient& rpc,
+                                              bool current_playing,
+                                              int timeout_ms,
+                                              std::string* err) {
+    SpacebarToggleOutcome out{};
+    bool bitwig_new_play = !current_playing;
+    if (rpc.togglePlaying(&bitwig_new_play, timeout_ms, err)) {
+        out.toggled_bitwig = true;
+        out.new_playing = bitwig_new_play;
+        return out;
+    }
+    out.toggled_bitwig = false;
+    out.new_playing = !current_playing;
+    return out;
 }
 
 bool BitwigRpcClient::setLoopAndPosition(double start_beat,

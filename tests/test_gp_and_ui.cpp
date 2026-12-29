@@ -5,6 +5,7 @@
 #include "nova_riff_gp.h"
 #include "nova_riff_highway.h"
 #include "nova_riff_shm.h"
+#include "nova_riff_stretcher.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -990,6 +991,235 @@ void testSelectDropdownsTunerAndUiAnimations() {
     std::printf("[PASS] 6. Styled Select dropdowns (10/10), Tuning presets, Precision Tuner & 60fps UI animations\n");
 }
 
+// ============================================================================
+// 7. Universal Spacebar Pass-Through (TCP :61172, UDP :50701, Standalone)
+//    & Host Transport-Stop Sync (host_playing true->false & SHM stale drop)
+// ============================================================================
+void testSpacebarPassThroughAndHostStopSync() {
+    // Ensure normal non-benchmark mode (earlier test #4 enables NOVA_BENCHMARK_RUN=1)
+    unsetenv("NOVA_BENCHMARK_RUN");
+
+    // 1. Allocate an unused local port and verify refused TCP returns false (not -1->true!)
+    int unused_fd = socket(AF_INET, SOCK_STREAM, 0);
+    check(unused_fd >= 0, "unused probe socket");
+    struct sockaddr_in unused_addr {};
+    unused_addr.sin_family = AF_INET;
+    unused_addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &unused_addr.sin_addr);
+    check(bind(unused_fd, reinterpret_cast<struct sockaddr*>(&unused_addr), sizeof(unused_addr)) == 0,
+          "bind unused probe port");
+    socklen_t ulen = sizeof(unused_addr);
+    check(getsockname(unused_fd, reinterpret_cast<struct sockaddr*>(&unused_addr), &ulen) == 0,
+          "getsockname unused probe port");
+    const int closed_port = ntohs(unused_addr.sin_port);
+    close(unused_fd);
+
+    BitwigRpcClient offline_rpc("127.0.0.1", closed_port);
+    offline_rpc.setUdpEndpoint("127.0.0.1", 0, "");
+    check(!offline_rpc.getTransport(150).ok, "refused TCP getTransport must return ok=false");
+    check(!offline_rpc.setPlaying(true, nullptr), "refused TCP setPlaying must return false");
+
+    // Standalone offline fallback: toggles local playback cleanly when neither bridge is reachable
+    SpacebarToggleOutcome off1 = handleSpacebarPlayPause(offline_rpc, false, 150, nullptr);
+    check(!off1.toggled_bitwig && off1.new_playing, "offline spacebar toggles local false -> true");
+    SpacebarToggleOutcome off2 = handleSpacebarPlayPause(offline_rpc, true, 150, nullptr);
+    check(!off2.toggled_bitwig && !off2.new_playing, "offline spacebar toggles local true -> false");
+
+    // 2. Mock Bitwig native agent TCP server (transport.get -> transport.set)
+    int tcp_srv = socket(AF_INET, SOCK_STREAM, 0);
+    check(tcp_srv >= 0, "mock TCP server socket");
+    int opt = 1;
+    setsockopt(tcp_srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in tcp_addr {};
+    tcp_addr.sin_family = AF_INET;
+    tcp_addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &tcp_addr.sin_addr);
+    check(bind(tcp_srv, reinterpret_cast<struct sockaddr*>(&tcp_addr), sizeof(tcp_addr)) == 0,
+          "mock TCP bind");
+    check(listen(tcp_srv, 8) == 0, "mock TCP listen");
+    socklen_t tlen = sizeof(tcp_addr);
+    check(getsockname(tcp_srv, reinterpret_cast<struct sockaddr*>(&tcp_addr), &tlen) == 0,
+          "mock TCP getsockname");
+    const int mock_tcp_port = ntohs(tcp_addr.sin_port);
+
+    std::atomic<bool> mock_playing{false};
+    std::atomic<int> mock_set_calls{0};
+    std::atomic<bool> tcp_stop{false};
+    std::thread tcp_thread([&]() {
+        while (!tcp_stop.load(std::memory_order_acquire)) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(tcp_srv, &rfds);
+            struct timeval tv {0, 50000};
+            int sel = select(tcp_srv + 1, &rfds, nullptr, nullptr, &tv);
+            if (sel <= 0) continue;
+            int cfd = accept(tcp_srv, nullptr, nullptr);
+            if (cfd < 0) continue;
+            char buf[4096];
+            ssize_t n = recv(cfd, buf, sizeof(buf) - 1, 0);
+            if (n > 0) {
+                buf[n] = '\0';
+                std::string req(buf, static_cast<size_t>(n));
+                if (req.find("transport.get") != std::string::npos) {
+                    std::string rep = std::string("{\"id\":\"1\",\"result\":{\"projectName\":\"_NOVA_SWARM_VERIFY_TEST\",\"playing\":") +
+                                      (mock_playing.load() ? "true" : "false") + ",\"tempo\":128.0}}\n";
+                    ssize_t w = send(cfd, rep.data(), rep.size(), 0);
+                    (void)w;
+                } else if (req.find("transport.set") != std::string::npos) {
+                    bool want = (req.find("\"playing\":true") != std::string::npos ||
+                                 req.find("\"playing\": true") != std::string::npos);
+                    mock_playing.store(want);
+                    mock_set_calls.fetch_add(1);
+                    std::string rep = "{\"id\":\"2\",\"result\":{\"ok\":true}}\n";
+                    ssize_t w = send(cfd, rep.data(), rep.size(), 0);
+                    (void)w;
+                }
+            }
+            close(cfd);
+        }
+    });
+
+    BitwigRpcClient tcp_rpc("127.0.0.1", mock_tcp_port);
+    tcp_rpc.setUdpEndpoint("127.0.0.1", 0, "");
+    SpacebarToggleOutcome t1 = handleSpacebarPlayPause(tcp_rpc, false, 300, nullptr);
+    check(t1.toggled_bitwig && t1.new_playing && mock_playing.load(),
+          "TCP spacebar toggles mock Bitwig false -> true");
+    SpacebarToggleOutcome t2 = handleSpacebarPlayPause(tcp_rpc, true, 300, nullptr);
+    check(t2.toggled_bitwig && !t2.new_playing && !mock_playing.load(),
+          "TCP spacebar toggles mock Bitwig true -> false");
+    check(mock_set_calls.load() == 2, "TCP mock received 2 transport.set calls");
+
+    tcp_stop.store(true, std::memory_order_release);
+    tcp_thread.join();
+    close(tcp_srv);
+
+    // 3. Fallback mock Agent Bridge UDP server (when TCP port is closed)
+    int udp_srv = socket(AF_INET, SOCK_DGRAM, 0);
+    check(udp_srv >= 0, "mock UDP server socket");
+    struct sockaddr_in udp_addr {};
+    udp_addr.sin_family = AF_INET;
+    udp_addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &udp_addr.sin_addr);
+    check(bind(udp_srv, reinterpret_cast<struct sockaddr*>(&udp_addr), sizeof(udp_addr)) == 0,
+          "mock UDP bind");
+    socklen_t udplen = sizeof(udp_addr);
+    check(getsockname(udp_srv, reinterpret_cast<struct sockaddr*>(&udp_addr), &udplen) == 0,
+          "mock UDP getsockname");
+    const int mock_udp_port = ntohs(udp_addr.sin_port);
+
+    std::atomic<bool> udp_playing{true};
+    std::atomic<int> udp_transport_calls{0};
+    std::atomic<bool> udp_stop{false};
+    std::thread udp_thread([&]() {
+        while (!udp_stop.load(std::memory_order_acquire)) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(udp_srv, &rfds);
+            struct timeval tv {0, 50000};
+            int sel = select(udp_srv + 1, &rfds, nullptr, nullptr, &tv);
+            if (sel <= 0) continue;
+            char buf[8192];
+            struct sockaddr_in peer {};
+            socklen_t plen = sizeof(peer);
+            ssize_t n = recvfrom(udp_srv, buf, sizeof(buf) - 1, 0,
+                                 reinterpret_cast<struct sockaddr*>(&peer), &plen);
+            if (n <= 0) continue;
+            buf[n] = '\0';
+            JsonValue req;
+            if (!JsonValue::parse(std::string_view(buf, static_cast<size_t>(n)), req, nullptr)) continue;
+            const auto* id_v = req.find("id");
+            const auto* meth_v = req.find("method");
+            const auto* rport_v = req.find("replyPort");
+            if (!id_v || !meth_v || !rport_v) continue;
+            std::string meth = meth_v->asString("");
+
+            JsonValue rep = JsonValue::makeObject();
+            rep.set("protocol", JsonValue::makeString("agent-bridge-for-bitwig/1"));
+            rep.set("id", JsonValue::makeString(id_v->asString("")));
+            rep.set("ok", JsonValue::makeBool(true));
+
+            if (meth == "status") {
+                JsonValue tr = JsonValue::makeObject();
+                tr.set("playing", JsonValue::makeBool(udp_playing.load()));
+                JsonValue pl = JsonValue::makeObject();
+                pl.set("transport", std::move(tr));
+                rep.set("payload", std::move(pl));
+            } else if (meth == "transport") {
+                const auto* pr = req.find("params");
+                const auto* pb = pr ? pr->find("playback") : nullptr;
+                std::string pbs = pb ? pb->asString("") : "";
+                if (pbs == "stop") udp_playing.store(false);
+                else if (pbs == "play") udp_playing.store(true);
+                udp_transport_calls.fetch_add(1);
+                rep.set("payload", JsonValue::makeObject());
+            }
+
+            std::string wire = rep.dump(false);
+            struct sockaddr_in dst {};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(static_cast<uint16_t>(rport_v->asInt(0)));
+            inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+            ssize_t w = sendto(udp_srv, wire.data(), wire.size(), 0,
+                               reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst));
+            (void)w;
+        }
+    });
+
+    BitwigRpcClient udp_fallback_rpc("127.0.0.1", closed_port);
+    udp_fallback_rpc.setUdpEndpoint("127.0.0.1", mock_udp_port, "test-token-123");
+    SpacebarToggleOutcome u1 = handleSpacebarPlayPause(udp_fallback_rpc, true, 300, nullptr);
+    check(u1.toggled_bitwig && !u1.new_playing && !udp_playing.load(),
+          "UDP fallback toggles mock Bitwig true -> false");
+    SpacebarToggleOutcome u2 = handleSpacebarPlayPause(udp_fallback_rpc, false, 300, nullptr);
+    check(u2.toggled_bitwig && u2.new_playing && udp_playing.load(),
+          "UDP fallback toggles mock Bitwig false -> true");
+    check(udp_transport_calls.load() == 2, "UDP mock received 2 transport calls");
+
+    udp_stop.store(true, std::memory_order_release);
+    udp_thread.join();
+    close(udp_srv);
+
+    // 4. Host Transport-Stop Sync state machine & StemStretcher stop reset
+    HostTransportSyncState hs{};
+    // Pure standalone stays playing when user toggles play
+    auto s_offline = syncHostTransportToHud(hs, false, false, true);
+    check(!s_offline.stop_triggered && s_offline.is_playing && !s_offline.host_connected,
+          "offline standalone preserves local play");
+
+    // Connect to live SHM while Bitwig is playing
+    auto s_play = syncHostTransportToHud(hs, true, true, false);
+    check(!s_play.stop_triggered && s_play.is_playing && s_play.host_connected,
+          "live SHM mirrors host_playing=true");
+
+    // Bitwig stops: host_playing true -> false MUST trigger immediate stop
+    auto s_stop = syncHostTransportToHud(hs, true, false, true);
+    check(s_stop.stop_triggered && !s_stop.is_playing && s_stop.host_connected,
+          "host_playing true -> false triggers immediate stop");
+
+    // Subsequent stopped frames do not re-trigger stop
+    auto s_still_stopped = syncHostTransportToHud(hs, true, false, false);
+    check(!s_still_stopped.stop_triggered && !s_still_stopped.is_playing,
+          "steady stopped state does not re-trigger");
+
+    // Bitwig resumes then SHM goes stale (engine stopped/plugin suspended): MUST stop immediately!
+    auto s_resume = syncHostTransportToHud(hs, true, true, false);
+    check(s_resume.is_playing && !s_resume.stop_triggered, "host resume mirrors playing");
+    auto s_stale = syncHostTransportToHud(hs, false, false, true);
+    check(s_stale.stop_triggered && !s_stale.is_playing && !s_stale.host_connected,
+          "SHM fresh->stale while playing halts playback instead of drifting on standalone clock");
+
+    // Verify StemStretcher unfreezes and resets cleanly on stop
+    StemStretcher stretcher;
+    stretcher.init(2, 48000.0, 1024);
+    stretcher.setWaitForNoteFreeze(true);
+    check(stretcher.isWaitForNoteFrozen(), "stretcher frozen before stop");
+    stretcher.setWaitForNoteFreeze(false);
+    stretcher.reset();
+    check(!stretcher.isWaitForNoteFrozen(), "stretcher cleanly unfrozen on stop");
+
+    std::printf("[PASS] 7. Universal Spacebar Pass-Through (TCP/UDP/Standalone) & Host Transport-Stop Sync\n");
+}
+
 } // namespace
 
 int main() {
@@ -999,6 +1229,7 @@ int main() {
     testDynamicBpmAndIpcSync();
     testCoachingOverlaysAndComperUi();
     testSelectDropdownsTunerAndUiAnimations();
+    testSpacebarPassThroughAndHostStopSync();
     std::printf("ALL TEST_GP_AND_UI CHECKS PASSED\n");
     return 0;
 }

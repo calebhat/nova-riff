@@ -526,13 +526,14 @@ private:
 };
 
 // ============================================================================
-// Bitwig Native Agent (:61172) + NOVASynthFX AF_UNIX IPC Save-Back Client
+// Bitwig Native Agent (:61172) + Agent Bridge UDP (:50701) + NOVASynthFX IPC
 // ============================================================================
 class BitwigRpcClient {
 public:
     explicit BitwigRpcClient(std::string host = "127.0.0.1", int port = 61172);
 
     void setEndpoint(std::string host, int port);
+    void setUdpEndpoint(std::string host, int port, std::string token_override = {});
 
     // Read-only transport query
     struct TransportStatus {
@@ -550,6 +551,11 @@ public:
 
     // Benchmark-guarded write methods (refuse live non-_NOVA_SWARM_VERIFY mutations when NOVA_BENCHMARK_RUN=1)
     bool setPlaying(bool playing, std::string* err = nullptr) const;
+    // Queries live Bitwig transport and toggles Play/Pause:
+    //   1. Primary: Bitwig native agent NDJSON TCP (127.0.0.1:61172, transport.get -> transport.set)
+    //   2. Fallback: Agent Bridge UDP (127.0.0.1:50701, status -> transport playback play/stop)
+    // Returns true iff Bitwig was toggled (writing new playing state to out_new_playing).
+    bool togglePlaying(bool* out_new_playing = nullptr, int timeout_ms = 250, std::string* err = nullptr) const;
     bool setLoopAndPosition(double start_beat, double length_beats, bool move_playhead = true, std::string* err = nullptr) const;
     bool setTempo(double bpm, std::string* err = nullptr) const;
 
@@ -576,14 +582,50 @@ public:
 private:
     std::string host_;
     int port_ = 61172;
+    std::string udp_host_ = "127.0.0.1";
+    int udp_port_ = 50701;
+    std::string udp_token_override_;
 
     bool sendRpc(const std::string& method,
                  const JsonValue& params,
                  JsonValue& out_reply,
                  int timeout_ms,
                  std::string* err) const;
+    bool tryUdpTogglePlaying(bool* out_new_playing, int timeout_ms, std::string* err) const;
     bool checkMutationAllowed(std::string* err) const;
 };
+
+// Pure host-transport synchronization state machine (shared by live UI loop & unit tests):
+// Guarantees that whenever Bitwig stops (host_playing: true -> false) OR the SHM tap goes
+// stale/suspended while playing (shm_fresh: true -> false), local playback stops IMMEDIATELY.
+struct HostTransportSyncState {
+    bool prev_shm_fresh = false;
+    bool prev_host_playing = false;
+};
+
+struct HostTransportSyncResult {
+    bool stop_triggered = false;
+    bool host_connected = false;
+    bool is_playing = false;
+};
+
+HostTransportSyncResult syncHostTransportToHud(HostTransportSyncState& state,
+                                               bool shm_fresh,
+                                               bool snap_playing,
+                                               bool current_hud_playing) noexcept;
+
+// Pure Spacebar / Play-Pause transport pass-through helper:
+// Attempts Bitwig Play/Pause toggle (TCP :61172 primary, UDP :50701 fallback) first;
+// when standalone/offline (bridge unreachable), cleanly toggles local playback state.
+struct SpacebarToggleOutcome {
+    bool toggled_bitwig = false;
+    bool new_playing = false;
+};
+
+SpacebarToggleOutcome handleSpacebarPlayPause(const BitwigRpcClient& rpc,
+                                              bool current_playing,
+                                              int timeout_ms = 250,
+                                              std::string* err = nullptr);
 
 // ============================================================================
 // PipeWire Standalone Mono Audio Capture (UMC404HD AUX2 Guitar / AUX1 Bass)

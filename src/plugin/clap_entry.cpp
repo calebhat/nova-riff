@@ -1431,6 +1431,11 @@ void CLAP_ABI pluginDeactivate(const clap_plugin_t* plugin) {
   if (NovaRiffShm* shm = self->shm) {
     if (shm->writer_pid.load(std::memory_order_relaxed) == self->pid) {
       shm->flags.fetch_and(~(kFlagTapActive | kFlagIsPlaying), std::memory_order_release);
+      uint64_t s = shm->seq.load(std::memory_order_relaxed);
+      if ((s & 1u) != 0u) ++s;
+      shm->seq.store(s + 1u, std::memory_order_release);
+      shm->updated_monotonic_ns = nowMonotonicNs();
+      shm->seq.store(s + 2u, std::memory_order_release);
     }
   }
 }
@@ -1445,6 +1450,13 @@ void CLAP_ABI pluginStopProcessing(const clap_plugin_t* plugin) {
   if (NovaRiffShm* shm = self->shm) {
     if (shm->writer_pid.load(std::memory_order_relaxed) == self->pid) {
       shm->flags.fetch_and(~kFlagIsPlaying, std::memory_order_release);
+      // Immediately publish fresh timestamp with kFlagIsPlaying cleared so NOVA Riff
+      // halts playback on the very next frame rather than waiting for the 250ms stale timeout.
+      uint64_t s = shm->seq.load(std::memory_order_relaxed);
+      if ((s & 1u) != 0u) ++s;
+      shm->seq.store(s + 1u, std::memory_order_release);
+      shm->updated_monotonic_ns = nowMonotonicNs();
+      shm->seq.store(s + 2u, std::memory_order_release);
     }
   }
 }

@@ -772,6 +772,43 @@ int main(int argc, char** argv) {
     double ignore_external_bpm_until_sec = 0.0;
     bool base_bpm_adopted_from_shm = false;
     bool wait_paused_bitwig = false;
+    bool ui_dirty = true;
+    HostTransportSyncState host_sync_state{};
+    struct SpacebarSharedState {
+        std::atomic<bool> in_flight{false};
+        std::atomic<int> result_state{0}; // 0=none, 1=local_pause, 2=local_play, 3=daw_pause, 4=daw_play
+    };
+    auto spacebar_state = std::make_shared<SpacebarSharedState>();
+    double last_spacebar_sec = -10.0;
+
+    auto stopAllLocalPlayback = [&]() {
+        hud.is_playing = false;
+        wait_paused_bitwig = false;
+        stretcher.setWaitForNoteFreeze(false);
+        stretcher.reset();
+        ui_dirty = true;
+    };
+
+    auto triggerPlayPauseToggle = [&]() {
+        if ((hud.wall_time_sec - last_spacebar_sec) < 0.12) return;
+        bool expected = false;
+        if (!spacebar_state->in_flight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        last_spacebar_sec = hud.wall_time_sec;
+        const bool cur_play = hud.is_playing;
+        const BitwigRpcClient rpc_copy = bitwig_rpc;
+        auto sb = spacebar_state;
+        std::thread([rpc_copy, cur_play, sb]() {
+            struct Guard {
+                std::shared_ptr<SpacebarSharedState> st;
+                ~Guard() { st->in_flight.store(false, std::memory_order_release); }
+            } g{sb};
+            SpacebarToggleOutcome out = handleSpacebarPlayPause(rpc_copy, cur_play, 220, nullptr);
+            int code = out.toggled_bitwig ? (out.new_playing ? 4 : 3) : (out.new_playing ? 2 : 1);
+            sb->result_state.store(code, std::memory_order_release);
+        }).detach();
+    };
 
     auto applySpeedPercent = [&](int new_pct, bool notify_toast) {
         new_pct = std::clamp(new_pct, 25, 125);
@@ -817,7 +854,6 @@ int main(int argc, char** argv) {
     double pocket_offset_sum_ms = 0.0;
 
     double last_render_wall_sec = -10.0;
-    bool ui_dirty = true;
     HighwayRenderer::updateUiAnimations(chart, hud, 0.0, true);
 
     auto setActiveViewMode = [&](int mode) {
@@ -1085,12 +1121,7 @@ int main(int argc, char** argv) {
                     } else if (HighwayRenderer::HeaderHitboxes::kModeKeys.contains(cx, cy)) {
                         setActiveViewMode(3);
                     } else if (HighwayRenderer::HeaderHitboxes::kPlayPauseBtn.contains(cx, cy)) {
-                        bool target_play = !hud.is_playing;
-                        hud.is_playing = target_play;
-                        std::thread([&bitwig_rpc, target_play]() {
-                            bitwig_rpc.setPlaying(target_play, nullptr);
-                        }).detach();
-                        showToast(target_play ? "PLAYBACK: PLAYING" : "PLAYBACK: PAUSED");
+                        triggerPlayPauseToggle();
                     } else if (HighwayRenderer::HeaderHitboxes::kLoopBtn.contains(cx, cy)) {
                         hud.is_looping = !hud.is_looping;
                         showToast(hud.is_looping ? "LOOP REPEAT: ON" : "LOOP REPEAT: OFF");
@@ -1316,12 +1347,9 @@ int main(int argc, char** argv) {
                            (key == SDLK_SLASH && (mod & SDL_KMOD_SHIFT))) {
                     setActiveViewMode(hud.show_help_overlay ? 0 : 3);
                 } else if (key == SDLK_SPACE) {
-                    bool target_play = !hud.is_playing;
-                    hud.is_playing = target_play;
-                    std::thread([&bitwig_rpc, target_play]() {
-                        bitwig_rpc.setPlaying(target_play, nullptr);
-                    }).detach();
-                    showToast(target_play ? "PLAYBACK: PLAYING" : "PLAYBACK: PAUSED");
+                    if ((mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0) {
+                        triggerPlayPauseToggle();
+                    }
                 } else if (key == SDLK_P) {
                     if (hud.practice_mode) {
                         applySpeedPercent(100, true);
@@ -1379,9 +1407,32 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Apply completed non-blocking Spacebar / Play-Pause toggle outcome on UI thread
+        if (int sp_code = spacebar_state->result_state.exchange(0, std::memory_order_acq_rel); sp_code != 0) {
+            const bool toggled_daw = (sp_code == 3 || sp_code == 4);
+            const bool new_play = (sp_code == 2 || sp_code == 4);
+            if (!new_play) {
+                stopAllLocalPlayback();
+            } else {
+                hud.is_playing = true;
+                ui_dirty = true;
+            }
+            if (toggled_daw) {
+                hud.bitwig_connected = true;
+                showToast(new_play ? "BITWIG: PLAYING" : "BITWIG: PAUSED");
+            } else {
+                showToast(new_play ? "PLAYBACK: PLAYING" : "PLAYBACK: PAUSED");
+            }
+        }
+
         // 1. Transport Sync & Bidirectional Dynamic DAW BPM / Practice Mode Sync (#1346)
         TransportSnapshot snap{};
         bool shm_fresh = shm && readTransportSnapshot(shm, snap) && snap.valid && !snap.stale;
+        const HostTransportSyncResult hsync = syncHostTransportToHud(
+            host_sync_state, shm_fresh, snap.isPlaying(), hud.is_playing);
+        if (hsync.stop_triggered) {
+            stopAllLocalPlayback();
+        }
         double raw_peak_dbfs = -60.0;
         if (shm_fresh) {
             hud.shm_tap_active = snap.isTapActive();
@@ -1415,7 +1466,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            hud.is_playing = snap.isPlaying();
+            hud.is_playing = hsync.is_playing;
             hud.is_looping = snap.isLooping();
             hud.current_beat = snap.interpolated_ppq;
             if (snap.ppq_loop_end > snap.ppq_loop_start + 0.5) {
@@ -1441,6 +1492,7 @@ int main(int argc, char** argv) {
             hud.di_hum_flag = snap.isDiHum();
         } else {
             hud.shm_tap_active = false;
+            hud.is_playing = hsync.is_playing;
             if (!pw_attempted) {
                 pw_attempted = true;
                 pw_capture.start(chart.instrument, 48000, nullptr);
