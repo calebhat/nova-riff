@@ -24,6 +24,7 @@ find_package(Threads REQUIRED)
 add_library(nova_riff_clap MODULE
   "${NOVA_RIFF_CLAP_ROOT}/src/plugin/clap_entry.cpp"
   "${NOVA_RIFF_CLAP_ROOT}/src/dsp/riff_auditor.cpp"
+  "${NOVA_RIFF_CLAP_ROOT}/src/dsp/articulation_classifier.cpp"
 )
 
 target_compile_features(nova_riff_clap PRIVATE cxx_std_20)
@@ -32,6 +33,7 @@ target_compile_options(nova_riff_clap PRIVATE
 )
 target_include_directories(nova_riff_clap PRIVATE
   "${NOVA_RIFF_CLAP_ROOT}/include"
+  "${NOVA_RIFF_CLAP_ROOT}/src/dsp"
   "${NOVA_RIFF_CLAP_INCLUDE_DIR}"
 )
 
@@ -74,3 +76,21 @@ if(UNIX AND NOT APPLE)
 endif()
 
 add_test(NAME test_clap_plugin COMMAND test_clap_plugin)
+
+add_executable(test_articulation_classifier
+  "${NOVA_RIFF_CLAP_ROOT}/tests/test_articulation_classifier.cpp"
+  "${NOVA_RIFF_CLAP_ROOT}/src/dsp/articulation_classifier.cpp"
+)
+target_compile_features(test_articulation_classifier PRIVATE cxx_std_20)
+target_compile_options(test_articulation_classifier PRIVATE
+  $<$<CXX_COMPILER_ID:GNU,Clang>:-O3 -Wall -Wextra>
+)
+target_include_directories(test_articulation_classifier PRIVATE
+  "${NOVA_RIFF_CLAP_ROOT}/include"
+  "${NOVA_RIFF_CLAP_ROOT}/src/dsp"
+)
+target_link_libraries(test_articulation_classifier PRIVATE Threads::Threads)
+if(UNIX AND NOT APPLE)
+  target_link_libraries(test_articulation_classifier PRIVATE m)
+endif()
+add_test(NAME test_articulation_classifier COMMAND test_articulation_classifier)

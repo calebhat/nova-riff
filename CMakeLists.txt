@@ -31,6 +31,7 @@ add_library(nova_riff_dsp STATIC
   src/dsp/riff_auditor.cpp
   src/dsp/stem_stretcher.cpp
   src/dsp/latency_calibrator.cpp
+  src/dsp/articulation_classifier.cpp
 )
 
 target_include_directories(nova_riff_dsp PUBLIC

@@ -22,6 +22,7 @@
  * SOFTWARE.
  */
 
+#include "articulation_classifier.h"
 #include "nova_riff_audit.h"
 #include "nova_riff_clap.h"
 
@@ -593,9 +594,11 @@ enum ParamId : clap_id {
   kParamBypass = 105,
   kParamRepeaterSpeedPct = 106,
   kParamWaitForNote = 107,
+  kParamSlapTriggerMode = 108,
+  kParamHyperpopCtrl = 109,
 };
 
-constexpr uint32_t kParamCount = 8u;
+constexpr uint32_t kParamCount = 10u;
 
 enum TransportReqKind : uint8_t {
   kTrNone = 0,
@@ -618,21 +621,23 @@ struct DiMidiTracker {
   int16_t active_key = -1;
   int32_t next_note_id = 1;
   int32_t active_note_id = -1;
-  float env = 0.0f;
-  float prev_sample = 0.0f;
-  uint32_t samples_since_zc = 0;
-  float est_period_samples = 0.0f;
-  uint32_t hold_frames = 0;
+  bool slap_note_active = false;
+  int32_t slap_note_id = -1;
+  uint32_t slap_hold_remaining = 0;
+  bool harmonic_note_active = false;
+  int16_t harmonic_key = -1;
+  int32_t harmonic_note_id = -1;
 
   void reset() noexcept {
     note_active = false;
     active_key = -1;
     active_note_id = -1;
-    env = 0.0f;
-    prev_sample = 0.0f;
-    samples_since_zc = 0;
-    est_period_samples = 0.0f;
-    hold_frames = 0;
+    slap_note_active = false;
+    slap_note_id = -1;
+    slap_hold_remaining = 0;
+    harmonic_note_active = false;
+    harmonic_key = -1;
+    harmonic_note_id = -1;
   }
 };
 
@@ -676,10 +681,13 @@ struct NovaRiffClapPlugin {
       std::atomic<double>{0.0},   // kParamBypass: 0=Active, 1=Bypass
       std::atomic<double>{100.0}, // kParamRepeaterSpeedPct: 25..125%
       std::atomic<double>{0.0},   // kParamWaitForNote: 0=Off, 1=On
+      std::atomic<double>{0.0},   // kParamSlapTriggerMode: 0=Note Trigger, 1=MIDI CC
+      std::atomic<double>{1.0},   // kParamHyperpopCtrl: 0=Off, 1=On
   }};
 
   // Strictly RT audio-thread owned live DI telemetry & MPE/MIDI emitter (zero locks, zero allocs)
   nova_riff::LiveDiState live_di_state{};
+  nova_riff::ArticulationClassifier art_classifier{};
   DiMidiTracker midi_tracker{};
   std::atomic<bool> reset_di_peak_req{false};
 
@@ -1595,6 +1603,12 @@ constexpr std::array<ParamSpec, kParamCount> kParamSpecs = {{
     {kParamWaitForNote,
      CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE,
      "Wait For Note", "Practice", 0.0, 1.0, 0.0},
+    {kParamSlapTriggerMode,
+     CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_ENUM | CLAP_PARAM_IS_AUTOMATABLE,
+     "Slap Trigger Mode", "MIDI", 0.0, 1.0, 0.0},
+    {kParamHyperpopCtrl,
+     CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE,
+     "Hyperpop Controller", "MIDI", 0.0, 1.0, 1.0},
 }};
 
 int paramIndexById(clap_id param_id) noexcept {
@@ -1678,9 +1692,13 @@ bool CLAP_ABI paramsValueToText(const clap_plugin_t* /*plugin*/,
     case kParamInstrumentMode:
       std::snprintf(out_buffer, out_buffer_capacity, "%s", value >= 0.5 ? "Bass" : "Guitar");
       return true;
+    case kParamSlapTriggerMode:
+      std::snprintf(out_buffer, out_buffer_capacity, "%s", value >= 0.5 ? "MIDI CC" : "Note Trigger");
+      return true;
     case kParamMidiOutEnable:
     case kParamBypass:
     case kParamWaitForNote:
+    case kParamHyperpopCtrl:
       std::snprintf(out_buffer, out_buffer_capacity, "%s", value >= 0.5 ? "On" : "Off");
       return true;
     case kParamDiResetPeak:
@@ -1711,6 +1729,11 @@ bool CLAP_ABI paramsTextToValue(const clap_plugin_t* /*plugin*/,
   if (param_id == kParamInstrumentMode) {
     if (sv == "Bass" || sv == "bass" || sv == "1") { *out_value = 1.0; return true; }
     if (sv == "Guitar" || sv == "guitar" || sv == "0") { *out_value = 0.0; return true; }
+    return false;
+  }
+  if (param_id == kParamSlapTriggerMode) {
+    if (sv == "MIDI CC" || sv == "cc" || sv == "CC" || sv == "1") { *out_value = 1.0; return true; }
+    if (sv == "Note Trigger" || sv == "note" || sv == "Note" || sv == "0") { *out_value = 0.0; return true; }
     return false;
   }
   if (sv == "On" || sv == "on" || sv == "true" || sv == "Reset") {
@@ -1748,19 +1771,27 @@ const clap_plugin_params_t kExtParams = {
 };
 
 uint32_t CLAP_ABI remoteControlsCount(const clap_plugin_t* /*plugin*/) {
-  return 1u;
+  return 2u;
 }
 
 bool CLAP_ABI remoteControlsGet(const clap_plugin_t* /*plugin*/,
                                 uint32_t page_index,
                                 clap_remote_controls_page_t* page) {
-  if (!page || page_index != 0u) return false;
+  if (!page || page_index >= 2u) return false;
   std::memset(page, 0, sizeof(*page));
   std::snprintf(page->section_name, sizeof(page->section_name), "NOVA Riff");
-  page->page_id = 0u;
-  std::snprintf(page->page_name, sizeof(page->page_name), "Main Controls");
-  for (uint32_t i = 0; i < CLAP_REMOTE_CONTROLS_COUNT; ++i) {
-    page->param_ids[i] = (i < kParamCount) ? kParamSpecs[i].id : CLAP_INVALID_ID;
+  page->page_id = page_index;
+  if (page_index == 0u) {
+    std::snprintf(page->page_name, sizeof(page->page_name), "Main Controls");
+    for (uint32_t i = 0; i < CLAP_REMOTE_CONTROLS_COUNT; ++i) {
+      page->param_ids[i] = (i < 8u) ? kParamSpecs[i].id : CLAP_INVALID_ID;
+    }
+  } else {
+    std::snprintf(page->page_name, sizeof(page->page_name), "Bass Hyperpop Ctrl");
+    for (uint32_t i = 0; i < CLAP_REMOTE_CONTROLS_COUNT; ++i) {
+      const uint32_t pidx = 8u + i;
+      page->param_ids[i] = (pidx < kParamCount) ? kParamSpecs[pidx].id : CLAP_INVALID_ID;
+    }
   }
   page->is_for_preset = false;
   return true;
@@ -1832,7 +1863,80 @@ const clap_plugin_project_location_t kExtProjectLocation = {
     projectLocationSet,
 };
 
-// Strictly RT zero-alloc DI -> CLAP Note + Note Expression (MPE) emitter scaffolding.
+inline void pushClapNote(const clap_output_events_t* out_events,
+                         uint32_t sample_time,
+                         uint16_t type,
+                         int32_t note_id,
+                         int16_t channel,
+                         int16_t key,
+                         double velocity) noexcept {
+  clap_event_note_t ev{};
+  ev.header.size = sizeof(ev);
+  ev.header.time = sample_time;
+  ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+  ev.header.type = type;
+  ev.note_id = note_id;
+  ev.port_index = 0;
+  ev.channel = channel;
+  ev.key = key;
+  ev.velocity = std::clamp(velocity, 0.0, 1.0);
+  (void)out_events->try_push(out_events, &ev.header);
+}
+
+inline void pushClapExpr(const clap_output_events_t* out_events,
+                         uint32_t sample_time,
+                         clap_note_expression expr_id,
+                         int32_t note_id,
+                         int16_t channel,
+                         int16_t key,
+                         double value) noexcept {
+  clap_event_note_expression_t ev{};
+  ev.header.size = sizeof(ev);
+  ev.header.time = sample_time;
+  ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+  ev.header.type = CLAP_EVENT_NOTE_EXPRESSION;
+  ev.expression_id = expr_id;
+  ev.note_id = note_id;
+  ev.port_index = 0;
+  ev.channel = channel;
+  ev.key = key;
+  ev.value = value;
+  (void)out_events->try_push(out_events, &ev.header);
+}
+
+inline void pushClapMidi3(const clap_output_events_t* out_events,
+                          uint32_t sample_time,
+                          uint8_t status,
+                          uint8_t d1,
+                          uint8_t d2) noexcept {
+  clap_event_midi_t ev{};
+  ev.header.size = sizeof(ev);
+  ev.header.time = sample_time;
+  ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+  ev.header.type = CLAP_EVENT_MIDI;
+  ev.port_index = 0;
+  ev.data[0] = status;
+  ev.data[1] = static_cast<uint8_t>(d1 & 0x7Fu);
+  ev.data[2] = static_cast<uint8_t>(d2 & 0x7Fu);
+  (void)out_events->try_push(out_events, &ev.header);
+}
+
+inline void pushClapPitchBend(const clap_output_events_t* out_events,
+                              uint32_t sample_time,
+                              uint8_t channel,
+                              double tuning_st,
+                              double bend_range_st) noexcept {
+  const double safe_range = std::max(1.0, bend_range_st);
+  const double norm = std::clamp(tuning_st / safe_range, -1.0, 1.0);
+  const int pb14 = std::clamp(static_cast<int>(std::llround(8192.0 + norm * 8191.0)), 0, 16383);
+  pushClapMidi3(out_events,
+                sample_time,
+                static_cast<uint8_t>(0xE0u | (channel & 0x0Fu)),
+                static_cast<uint8_t>(pb14 & 0x7Fu),
+                static_cast<uint8_t>((pb14 >> 7) & 0x7Fu));
+}
+
+// Strictly RT zero-alloc DI -> CLAP Note + Note Expression (MPE) + Hyperpop Bass Articulation emitter.
 // Active ONLY when kParamMidiOutEnable >= 0.5 and plugin is not bypassed.
 void emitDiMidiScaffoldingRT(NovaRiffClapPlugin* self,
                              const float* ch0,
@@ -1843,122 +1947,141 @@ void emitDiMidiScaffoldingRT(NovaRiffClapPlugin* self,
   const bool bypassed = self->params[5].load(std::memory_order_relaxed) >= 0.5;
   DiMidiTracker& mt = self->midi_tracker;
 
+  auto allocNoteId = [&]() noexcept -> int32_t {
+    const int32_t id = mt.next_note_id++;
+    if (mt.next_note_id <= 0) mt.next_note_id = 1;
+    return id;
+  };
+
   if (!enabled || bypassed) {
     if (mt.note_active) {
-      clap_event_note_t off{};
-      off.header.size = sizeof(off);
-      off.header.time = 0u;
-      off.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-      off.header.type = CLAP_EVENT_NOTE_OFF;
-      off.note_id = mt.active_note_id;
-      off.port_index = 0;
-      off.channel = 0;
-      off.key = mt.active_key;
-      off.velocity = 0.0;
-      (void)out_events->try_push(out_events, &off.header);
-      mt.reset();
+      pushClapNote(out_events, 0u, CLAP_EVENT_NOTE_OFF, mt.active_note_id, 0, mt.active_key, 0.0);
     }
+    if (mt.slap_note_active) {
+      pushClapNote(out_events, 0u, CLAP_EVENT_NOTE_OFF, mt.slap_note_id, 9, 36, 0.0);
+    }
+    if (mt.harmonic_note_active) {
+      pushClapNote(out_events, 0u, CLAP_EVENT_NOTE_OFF, mt.harmonic_note_id, 1, mt.harmonic_key, 0.0);
+    }
+    mt.reset();
+    self->art_classifier.reset();
     return;
   }
 
-  const float sens = static_cast<float>(std::clamp(self->params[2].load(std::memory_order_relaxed), 0.0, 1.0));
   const bool is_bass = self->params[0].load(std::memory_order_relaxed) >= 0.5;
-  const float open_thresh = 0.045f - 0.032f * sens;   // higher sens -> lower onset threshold
-  const float close_thresh = open_thresh * 0.45f;
-  const float sr = static_cast<float>(std::max<uint32_t>(8000u, self->sample_rate));
-  const float min_f = is_bass ? 35.0f : 72.0f;
-  const float max_f = is_bass ? 420.0f : 1200.0f;
-  const uint32_t min_p = static_cast<uint32_t>(sr / max_f);
-  const uint32_t max_p = static_cast<uint32_t>(sr / min_f);
+  const float sens = static_cast<float>(std::clamp(self->params[2].load(std::memory_order_relaxed), 0.0, 1.0));
+  const double bend_range = std::clamp(self->params[3].load(std::memory_order_relaxed), 1.0, 48.0);
+  const bool slap_cc_mode = self->params[8].load(std::memory_order_relaxed) >= 0.5;
+  const bool hyperpop_on = self->params[9].load(std::memory_order_relaxed) >= 0.5;
+  const uint32_t sr = std::max<uint32_t>(8000u, self->sample_rate);
 
-  float peak = 0.0f;
-  for (uint32_t i = 0; i < frames; ++i) {
-    const float s = ch0[i];
-    const float a = std::fabs(s);
-    if (a > peak) peak = a;
-    mt.env = 0.96f * mt.env + 0.04f * a;
-    ++mt.samples_since_zc;
-    if (mt.prev_sample <= 0.0f && s > 0.0f) {
-      if (mt.samples_since_zc >= min_p && mt.samples_since_zc <= max_p) {
-        const float obs = static_cast<float>(mt.samples_since_zc);
-        mt.est_period_samples = (mt.est_period_samples <= 0.0f)
-                                    ? obs
-                                    : (0.75f * mt.est_period_samples + 0.25f * obs);
-      }
-      mt.samples_since_zc = 0;
+  self->art_classifier.setInstrumentBass(is_bass);
+  self->art_classifier.setSensitivity(sens);
+  self->art_classifier.setBendRange(static_cast<float>(bend_range));
+
+  // Auto-release active percussive slap trigger note after ~35 ms
+  if (mt.slap_note_active) {
+    if (mt.slap_hold_remaining <= frames) {
+      pushClapNote(out_events, mt.slap_hold_remaining, CLAP_EVENT_NOTE_OFF, mt.slap_note_id, 9, 36, 0.0);
+      mt.slap_note_active = false;
+      mt.slap_note_id = -1;
+      mt.slap_hold_remaining = 0;
+    } else {
+      mt.slap_hold_remaining -= frames;
     }
-    mt.prev_sample = s;
   }
 
-  if (!mt.note_active && mt.env >= open_thresh && mt.est_period_samples >= static_cast<float>(min_p)) {
-    const double hz = static_cast<double>(sr) / static_cast<double>(mt.est_period_samples);
-    const double cont_midi = 69.0 + 12.0 * std::log2(std::max(1.0, hz) / 440.0);
-    const int16_t key = static_cast<int16_t>(std::clamp(static_cast<int>(std::llround(cont_midi)), 24, 96));
-    mt.active_key = key;
-    mt.active_note_id = mt.next_note_id++;
-    if (mt.next_note_id <= 0) mt.next_note_id = 1;
-    mt.note_active = true;
-    mt.hold_frames = 0;
+  nova_riff::ArticulationBlockOutput art_out{};
+  self->art_classifier.processBlock(ch0, frames, art_out);
 
-    clap_event_note_t on{};
-    on.header.size = sizeof(on);
-    on.header.time = 0u;
-    on.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-    on.header.type = CLAP_EVENT_NOTE_ON;
-    on.note_id = mt.active_note_id;
-    on.port_index = 0;
-    on.channel = 0;
-    on.key = key;
-    on.velocity = std::clamp(static_cast<double>(peak) * 1.4, 0.15, 1.0);
-    (void)out_events->try_push(out_events, &on.header);
-  } else if (mt.note_active) {
-    mt.hold_frames += frames;
-    if (mt.env < close_thresh && mt.hold_frames >= static_cast<uint32_t>(sr * 0.03f)) {
-      clap_event_note_t off{};
-      off.header.size = sizeof(off);
-      off.header.time = frames - 1u;
-      off.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-      off.header.type = CLAP_EVENT_NOTE_OFF;
-      off.note_id = mt.active_note_id;
-      off.port_index = 0;
-      off.channel = 0;
-      off.key = mt.active_key;
-      off.velocity = 0.0;
-      (void)out_events->try_push(out_events, &off.header);
-      mt.note_active = false;
-      mt.active_key = -1;
-      mt.active_note_id = -1;
-    } else if (mt.est_period_samples >= static_cast<float>(min_p)) {
-      const double hz = static_cast<double>(sr) / static_cast<double>(mt.est_period_samples);
-      const double cont_midi = 69.0 + 12.0 * std::log2(std::max(1.0, hz) / 440.0);
-      const double bend_range = std::clamp(self->params[3].load(std::memory_order_relaxed), 1.0, 48.0);
-      const double tuning = std::clamp(cont_midi - static_cast<double>(mt.active_key), -bend_range, bend_range);
+  for (uint32_t k = 0; k < art_out.count; ++k) {
+    const nova_riff::ArticulationEvent& ev = art_out.events[k];
+    const uint32_t ts = std::min<uint32_t>(ev.sample_offset, frames - 1u);
 
-      clap_event_note_expression_t expr_tune{};
-      expr_tune.header.size = sizeof(expr_tune);
-      expr_tune.header.time = 0u;
-      expr_tune.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-      expr_tune.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-      expr_tune.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
-      expr_tune.note_id = mt.active_note_id;
-      expr_tune.port_index = 0;
-      expr_tune.channel = 0;
-      expr_tune.key = mt.active_key;
-      expr_tune.value = tuning;
-      (void)out_events->try_push(out_events, &expr_tune.header);
-
-      clap_event_note_expression_t expr_press{};
-      expr_press.header.size = sizeof(expr_press);
-      expr_press.header.time = 0u;
-      expr_press.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-      expr_press.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-      expr_press.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE;
-      expr_press.note_id = mt.active_note_id;
-      expr_press.port_index = 0;
-      expr_press.channel = 0;
-      expr_press.key = mt.active_key;
-      expr_press.value = std::clamp(static_cast<double>(mt.env) * 2.2, 0.0, 1.0);
-      (void)out_events->try_push(out_events, &expr_press.header);
+    switch (ev.kind) {
+      case nova_riff::ArticulationEventKind::NoteOn: {
+        mt.active_key = ev.midi_key;
+        mt.active_note_id = allocNoteId();
+        mt.note_active = true;
+        pushClapNote(out_events, ts, CLAP_EVENT_NOTE_ON, mt.active_note_id, 0, mt.active_key, ev.velocity);
+        pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_PRESSURE, mt.active_note_id, 0, mt.active_key, ev.pressure);
+        if (hyperpop_on) {
+          pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_BRIGHTNESS, mt.active_note_id, 0, mt.active_key, ev.brightness);
+          pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_EXPRESSION, mt.active_note_id, 0, mt.active_key, ev.expression);
+        }
+        break;
+      }
+      case nova_riff::ArticulationEventKind::NoteOff: {
+        if (mt.note_active) {
+          pushClapNote(out_events, ts, CLAP_EVENT_NOTE_OFF, mt.active_note_id, 0, mt.active_key, 0.0);
+          mt.note_active = false;
+          mt.active_key = -1;
+          mt.active_note_id = -1;
+        }
+        if (mt.harmonic_note_active) {
+          pushClapNote(out_events, ts, CLAP_EVENT_NOTE_OFF, mt.harmonic_note_id, 1, mt.harmonic_key, 0.0);
+          mt.harmonic_note_active = false;
+          mt.harmonic_key = -1;
+          mt.harmonic_note_id = -1;
+        }
+        break;
+      }
+      case nova_riff::ArticulationEventKind::ArticulationTag: {
+        if (!hyperpop_on) break;
+        if (ev.articulation == nova_riff::Articulation::Slap) {
+          if (slap_cc_mode) {
+            const uint8_t cc_val = static_cast<uint8_t>(std::clamp(static_cast<int>(ev.velocity * 127.0f), 110, 127));
+            pushClapMidi3(out_events, ts, 0xB0u, 20u, cc_val);
+            if (mt.note_active) {
+              pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_EXPRESSION, mt.active_note_id, 0, mt.active_key, 0.96);
+            }
+          } else {
+            if (mt.slap_note_active) {
+              pushClapNote(out_events, ts, CLAP_EVENT_NOTE_OFF, mt.slap_note_id, 9, 36, 0.0);
+            }
+            mt.slap_note_id = allocNoteId();
+            mt.slap_note_active = true;
+            mt.slap_hold_remaining = static_cast<uint32_t>(sr * 0.035f);
+            pushClapNote(out_events, ts, CLAP_EVENT_NOTE_ON, mt.slap_note_id, 9, 36, std::max(0.92f, ev.velocity));
+          }
+        } else if (ev.articulation == nova_riff::Articulation::Pop) {
+          if (mt.note_active) {
+            pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_EXPRESSION, mt.active_note_id, 0, mt.active_key, 1.0);
+            pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_BRIGHTNESS, mt.active_note_id, 0, mt.active_key, 0.98);
+            pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_PRESSURE, mt.active_note_id, 0, mt.active_key, 0.96);
+          }
+          pushClapMidi3(out_events, ts, 0xB0u, 74u, 124u);
+        } else if (ev.articulation == nova_riff::Articulation::PalmMute) {
+          if (mt.note_active) {
+            pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_BRIGHTNESS, mt.active_note_id, 0, mt.active_key, ev.brightness);
+            pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_EXPRESSION, mt.active_note_id, 0, mt.active_key, ev.expression);
+          }
+          pushClapMidi3(out_events, ts, 0xB0u, 74u, 24u);
+        } else if (ev.articulation == nova_riff::Articulation::NaturalHarmonic) {
+          if (mt.harmonic_note_active) {
+            pushClapNote(out_events, ts, CLAP_EVENT_NOTE_OFF, mt.harmonic_note_id, 1, mt.harmonic_key, 0.0);
+          }
+          mt.harmonic_key = static_cast<int16_t>(std::clamp<int>(ev.midi_key + 12, 60, 108));
+          mt.harmonic_note_id = allocNoteId();
+          mt.harmonic_note_active = true;
+          pushClapNote(out_events, ts, CLAP_EVENT_NOTE_ON, mt.harmonic_note_id, 1, mt.harmonic_key, ev.velocity);
+          pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_BRIGHTNESS, mt.harmonic_note_id, 1, mt.harmonic_key, 0.95);
+          pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_VIBRATO, mt.harmonic_note_id, 1, mt.harmonic_key, 0.45);
+        }
+        break;
+      }
+      case nova_riff::ArticulationEventKind::SlideUpdate: {
+        if (mt.note_active) {
+          pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_TUNING, mt.active_note_id, 0, mt.active_key, ev.tuning_st);
+          pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_BRIGHTNESS, mt.active_note_id, 0, mt.active_key, ev.brightness);
+          pushClapExpr(out_events, ts, CLAP_NOTE_EXPRESSION_PRESSURE, mt.active_note_id, 0, mt.active_key, ev.pressure);
+          pushClapPitchBend(out_events, ts, 0u, ev.tuning_st, bend_range);
+        }
+        break;
+      }
+      case nova_riff::ArticulationEventKind::None:
+      default:
+        break;
     }
   }
 }
@@ -2013,6 +2136,7 @@ bool CLAP_ABI pluginActivate(const clap_plugin_t* plugin,
   self->max_frames = max_frames_count;
   self->running_sample_pos = 0;
   nova_riff::reset_live_di_state(self->live_di_state, sample_rate);
+  self->art_classifier.init(sample_rate, self->params[0].load(std::memory_order_relaxed) >= 0.5);
   self->midi_tracker.reset();
   tryLockAudioMemoryOnce();
 
@@ -2069,6 +2193,7 @@ void CLAP_ABI pluginReset(const clap_plugin_t* plugin) {
   if (auto* self = asSelf(plugin)) {
     self->running_sample_pos = 0;
     nova_riff::reset_live_di_state(self->live_di_state, static_cast<double>(self->sample_rate));
+    self->art_classifier.reset();
     self->midi_tracker.reset();
   }
 }

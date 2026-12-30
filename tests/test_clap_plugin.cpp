@@ -178,16 +178,43 @@ struct MockHostContext {
 struct OutputEventCapture {
   std::vector<uint16_t> types;
   std::vector<int32_t> expr_ids;
+  std::vector<double> expr_vals;
+  std::vector<int16_t> note_channels;
+  std::vector<int16_t> note_keys;
+  std::vector<double> note_vels;
+  std::vector<uint8_t> midi_statuses;
+  std::vector<uint8_t> midi_d1;
+
+  void clear() {
+    types.clear();
+    expr_ids.clear();
+    expr_vals.clear();
+    note_channels.clear();
+    note_keys.clear();
+    note_vels.clear();
+    midi_statuses.clear();
+    midi_d1.clear();
+  }
 
   static bool CLAP_ABI tryPushCb(const clap_output_events_t* list,
                                  const clap_event_header_t* event) {
     auto* self = static_cast<OutputEventCapture*>(list->ctx);
     if (!self || !event) return false;
     self->types.push_back(event->type);
-    if (event->type == CLAP_EVENT_NOTE_EXPRESSION &&
-        event->size >= sizeof(clap_event_note_expression_t)) {
+    if (event->type == CLAP_EVENT_NOTE_ON && event->size >= sizeof(clap_event_note_t)) {
+      const auto* ne = reinterpret_cast<const clap_event_note_t*>(event);
+      self->note_channels.push_back(ne->channel);
+      self->note_keys.push_back(ne->key);
+      self->note_vels.push_back(ne->velocity);
+    } else if (event->type == CLAP_EVENT_NOTE_EXPRESSION &&
+               event->size >= sizeof(clap_event_note_expression_t)) {
       const auto* ne = reinterpret_cast<const clap_event_note_expression_t*>(event);
       self->expr_ids.push_back(ne->expression_id);
+      self->expr_vals.push_back(ne->value);
+    } else if (event->type == CLAP_EVENT_MIDI && event->size >= sizeof(clap_event_midi_t)) {
+      const auto* me = reinterpret_cast<const clap_event_midi_t*>(event);
+      self->midi_statuses.push_back(me->data[0]);
+      self->midi_d1.push_back(me->data[1]);
     }
     return true;
   }
@@ -410,10 +437,14 @@ int main(int argc, char** argv) {
                "missing required CLAP extensions (incl. params/remote-controls/note-ports/project-location)");
 
   // Verify clap.params + clap.remote-controls + clap.note-ports + clap.project-location
-  REQUIRE_TRUE(ext_params->count(plugin) == 8u, "expected 8 CLAP parameters");
+  REQUIRE_TRUE(ext_params->count(plugin) == 10u, "expected 10 CLAP parameters");
   clap_param_info_t pinfo{};
   REQUIRE_TRUE(ext_params->get_info(plugin, 1u, &pinfo) && pinfo.id == 101u,
                "param index 1 should be DI MIDI/MPE Out (101)");
+  REQUIRE_TRUE(ext_params->get_info(plugin, 8u, &pinfo) && pinfo.id == 108u,
+               "param index 8 should be Slap Trigger Mode (108)");
+  REQUIRE_TRUE(ext_params->get_info(plugin, 9u, &pinfo) && pinfo.id == 109u,
+               "param index 9 should be Hyperpop Controller (109)");
   char ptxt[64] = {};
   REQUIRE_TRUE(ext_params->value_to_text(plugin, 100u, 1.0, ptxt, sizeof(ptxt)) &&
                    std::strcmp(ptxt, "Bass") == 0,
@@ -421,12 +452,18 @@ int main(int argc, char** argv) {
   double pval = -1.0;
   REQUIRE_TRUE(ext_params->text_to_value(plugin, 100u, "Bass", &pval) && pval == 1.0,
                "Instrument Mode text_to_value('Bass') must be 1.0");
+  REQUIRE_TRUE(ext_params->value_to_text(plugin, 108u, 1.0, ptxt, sizeof(ptxt)) &&
+                   std::strcmp(ptxt, "MIDI CC") == 0,
+               "Slap Trigger Mode value_to_text(1.0) must be MIDI CC");
 
-  REQUIRE_TRUE(ext_rc->count(plugin) == 1u, "expected 1 remote controls page");
+  REQUIRE_TRUE(ext_rc->count(plugin) == 2u, "expected 2 remote controls pages");
   clap_remote_controls_page_t rc_page{};
   REQUIRE_TRUE(ext_rc->get(plugin, 0u, &rc_page) && rc_page.param_ids[0] == 100u &&
                    rc_page.param_ids[7] == 107u,
-               "remote controls page must map all 8 params");
+               "remote controls page 0 must map params 100..107");
+  REQUIRE_TRUE(ext_rc->get(plugin, 1u, &rc_page) && rc_page.param_ids[0] == 108u &&
+                   rc_page.param_ids[1] == 109u,
+               "remote controls page 1 must map hyperpop bass params 108..109");
 
   REQUIRE_TRUE(ext_note_ports->count(plugin, true) == 0u &&
                    ext_note_ports->count(plugin, false) == 1u,
@@ -702,7 +739,105 @@ int main(int argc, char** argv) {
   }
   REQUIRE_TRUE(saw_note_on && saw_note_expr,
                "DI MIDI/MPE emitter must emit CLAP_EVENT_NOTE_ON and CLAP_EVENT_NOTE_EXPRESSION when enabled");
+
+  // Stage 3: Verify Bass Hyperpop Controller events (slap note/CC, slide bend+brightness)
+  auto flushParam = [&](clap_id pid, double val) {
+    clap_event_param_value_t pv{};
+    pv.header.size = sizeof(pv);
+    pv.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    pv.header.type = CLAP_EVENT_PARAM_VALUE;
+    pv.param_id = pid;
+    pv.value = val;
+    SingleInputEventList wrap{&pv.header};
+    clap_input_events_t il{&wrap, SingleInputEventList::sizeCb, SingleInputEventList::getCb};
+    ext_params->flush(plugin, &il, &out_ev_list);
+  };
+  auto runArtBuf = [&](const std::vector<float>& sig) {
+    out_cap.clear();
+    REQUIRE_TRUE(plugin->activate(plugin, 48000.0, 1, 256), "activate art test failed");
+    REQUIRE_TRUE(plugin->start_processing(plugin), "start art test failed");
+    std::vector<float> out_blk(256);
+    for (size_t off = 0; off + 256 <= sig.size(); off += 256) {
+      float* ip[1] = {const_cast<float*>(sig.data() + off)};
+      float* op[1] = {out_blk.data()};
+      clap_audio_buffer_t ib{ip, nullptr, 1, 0, 0};
+      clap_audio_buffer_t ob{op, nullptr, 1, 0, 0};
+      clap_process_t ap{};
+      ap.frames_count = 256;
+      ap.transport = &transport;
+      ap.audio_inputs = &ib;
+      ap.audio_outputs = &ob;
+      ap.audio_inputs_count = 1;
+      ap.audio_outputs_count = 1;
+      ap.out_events = &out_ev_list;
+      REQUIRE_TRUE(plugin->process(plugin, &ap) == CLAP_PROCESS_CONTINUE, "art process failed");
+    }
+    plugin->stop_processing(plugin);
+    plugin->deactivate(plugin);
+  };
+
+  flushParam(100u, 1.0); // Bass
+  flushParam(103u, 12.0); // 12 st bend range
+  flushParam(108u, 0.0); // Slap Note Trigger mode
+  flushParam(109u, 1.0); // Hyperpop Controller On
+
+  // Slap waveform (Note Trigger mode -> ch 9 key 36 high velocity)
+  std::vector<float> slap_sig(12000, 0.0f);
+  for (size_t i = 0; i < 9600; ++i) {
+    const double t = static_cast<double>(i) / 48000.0;
+    const double atk = std::min(1.0, t / 0.0008);
+    slap_sig[i] = static_cast<float>(0.65 * (atk * std::exp(-t / 0.14) *
+                                                 (0.75 * std::sin(6.2831853 * 41.2 * t) +
+                                                  0.22 * std::sin(6.2831853 * 82.4 * t)) +
+                                             atk * std::exp(-t / 0.0045) *
+                                                 (0.9 * std::sin(6.2831853 * 2700.0 * t) +
+                                                  0.5 * std::sin(6.2831853 * 4100.0 * t))));
+  }
+  runArtBuf(slap_sig);
+  bool saw_slap_note = false;
+  for (size_t k = 0; k < out_cap.note_channels.size(); ++k) {
+    if (out_cap.note_channels[k] == 9 && out_cap.note_keys[k] == 36 && out_cap.note_vels[k] >= 0.9) {
+      saw_slap_note = true;
+    }
+  }
+  REQUIRE_TRUE(saw_slap_note, "Slap (Note mode) must emit ch=9 key=36 high-vel trigger");
+
+  // Slap CC mode -> MIDI CC#20
+  flushParam(108u, 1.0);
+  runArtBuf(slap_sig);
+  bool saw_slap_cc = false;
+  for (size_t k = 0; k < out_cap.midi_statuses.size(); ++k) {
+    if (out_cap.midi_statuses[k] == 0xB0u && out_cap.midi_d1[k] == 20u) saw_slap_cc = true;
+  }
+  REQUIRE_TRUE(saw_slap_cc, "Slap (CC mode) must emit MIDI CC#20 trigger");
+
+  // Slide waveform -> CLAP_NOTE_EXPRESSION_TUNING + BRIGHTNESS + MIDI Pitch Bend (0xE0)
+  std::vector<float> slide_sig(14400, 0.0f);
+  double ph = 0.0;
+  for (size_t i = 0; i < slide_sig.size(); ++i) {
+    const double t = static_cast<double>(i) / 48000.0;
+    const double u = (t > 0.06) ? std::min(1.0, (t - 0.06) / 0.14) : 0.0;
+    const double freq = 55.0 * std::pow(73.42 / 55.0, u);
+    ph += 6.283185307179586 * freq / 48000.0;
+    slide_sig[i] = static_cast<float>(0.55 * (1.0 - std::exp(-t / 0.004)) *
+                                      (0.75 * std::sin(ph) + 0.20 * std::sin(2.0 * ph)));
+  }
+  runArtBuf(slide_sig);
+  bool saw_tune_bend = false, saw_pb_midi = false;
+  for (size_t k = 0; k < out_cap.expr_ids.size(); ++k) {
+    if (out_cap.expr_ids[k] == CLAP_NOTE_EXPRESSION_TUNING && std::fabs(out_cap.expr_vals[k]) >= 0.8) {
+      saw_tune_bend = true;
+    }
+  }
+  for (uint8_t st : out_cap.midi_statuses) {
+    if (st == 0xE0u) saw_pb_midi = true;
+  }
+  REQUIRE_TRUE(saw_tune_bend && saw_pb_midi,
+               "Slide must emit continuous CLAP_NOTE_EXPRESSION_TUNING and MIDI Pitch Bend (0xE0)");
+
   // Turn MIDI out back off
+  flushParam(108u, 0.0);
+  flushParam(100u, 0.0);
   en_midi.value = 0.0;
   ext_params->flush(plugin, &in_ev_list, &out_ev_list);
 
