@@ -1220,6 +1220,102 @@ void testSpacebarPassThroughAndHostStopSync() {
     std::printf("[PASS] 7. Universal Spacebar Pass-Through (TCP/UDP/Standalone) & Host Transport-Stop Sync\n");
 }
 
+// ============================================================================
+// 8. Stage 2 Aspect-Preserving Letterbox, Inverse Hit-Test, Empty Defaults,
+//    Enharmonics, PipeWire Label Formatter & Dropdown Direction Fixes
+// ============================================================================
+void testStage2UiScalingAndDefectFixes() {
+    // 1. Aspect-preserving letterbox math across vertical split, ultrawide & 800x500
+    {
+        auto lb_tall = HighwayRenderer::computeLetterboxRect(860, 1400);
+        check(lb_tall.w == 860 && std::abs(lb_tall.h - 538) <= 1 && lb_tall.x == 0 && lb_tall.y > 400,
+              "Vertical split 860x1400 preserves 16:10 with vertical matte bars");
+        float cx = 0.0f, cy = 0.0f;
+        check(!HighwayRenderer::mapWindowToCanonical(100.0f, 100.0f, 860, 1400, cx, cy),
+              "Point inside top matte bar maps outside canvas");
+        check(HighwayRenderer::mapWindowToCanonical(430.0f, 700.0f, 860, 1400, cx, cy) &&
+                  std::fabs(cx - 720.0f) < 2.0f && std::fabs(cy - 450.0f) < 2.0f,
+              "Center of vertical split maps cleanly to canonical (720, 450)");
+
+        auto lb_wide = HighwayRenderer::computeLetterboxRect(3440, 1440);
+        check(lb_wide.h == 1440 && std::abs(lb_wide.w - 2304) <= 1 && lb_wide.y == 0 && lb_wide.x > 500,
+              "Ultrawide 3440x1440 preserves 16:10 with horizontal pillarboxes");
+        check(!HighwayRenderer::mapWindowToCanonical(20.0f, 720.0f, 3440, 1440, cx, cy),
+              "Point inside left pillarbox maps outside canvas");
+        check(HighwayRenderer::mapWindowToCanonical(1720.0f, 720.0f, 3440, 1440, cx, cy) &&
+                  std::fabs(cx - 720.0f) < 2.0f && std::fabs(cy - 450.0f) < 2.0f,
+              "Center of ultrawide maps cleanly to canonical (720, 450)");
+
+        auto lb_min = HighwayRenderer::computeLetterboxRect(800, 500);
+        check(lb_min.w == 800 && lb_min.h == 500 && lb_min.x == 0 && lb_min.y == 0,
+              "800x500 fills exact 16:10 with zero bars");
+    }
+
+    // 2. PipeWire AUX channel formatter never drops AUX1/AUX2
+    {
+        check(HighwayRenderer::formatPipeWireSourceLabel("PIPEWIRE: UMC404HD 192k Capture AUX2") == "UMC404HD | AUX2",
+              "PipeWire UMC404HD AUX2 label shortened cleanly");
+        check(HighwayRenderer::formatPipeWireSourceLabel("PIPEWIRE: capture_AUX1") == "UMC404HD | AUX1",
+              "PipeWire capture_AUX1 label shortened cleanly");
+        check(HighwayRenderer::formatPipeWireSourceLabel("SHM TAP: Live Guitar") == "SHM TAP: Live Guitar",
+              "SHM TAP label preserved verbatim");
+    }
+
+    // 3. Enharmonic flat spellings for Eb Standard (Db/Gb instead of C#/F#)
+    {
+        check(HighwayRenderer::midiToNoteName(49, true) == "Db3", "MIDI 49 flat enharmonic Db3");
+        check(HighwayRenderer::midiToNoteName(54, true) == "Gb3", "MIDI 54 flat enharmonic Gb3");
+        check(HighwayRenderer::midiToNoteName(49, false) == "C#3", "MIDI 49 sharp default C#3");
+    }
+
+    // 4. Tuning dropdown opens UPWARD cleanly and widens to 280px for Bass Eb Standard
+    {
+        bool opens_up = false;
+        auto m_tun = HighwayRenderer::selectMenuRect(HighwayHudState::SelectId::Tuning, 5, &opens_up);
+        check(opens_up && m_tun.w >= 280.0f && m_tun.y >= 12.0f && (m_tun.y + m_tun.h) <= 688.0f,
+              "kTuning opens upward and is >= 280px wide");
+        auto m_tt = HighwayRenderer::selectMenuRect(HighwayHudState::SelectId::TunerTuning, 4, nullptr);
+        check(m_tt.w >= 280.0f && HighwayRenderer::SelectHitboxes::kTunerTuning.w >= 280.0f,
+              "kTunerTuning trigger & menu are >= 280px wide");
+    }
+
+    // 5. Clean zero-input defaults (no fake 95.7%, 94%, F2, -11.4 dBFS!)
+    {
+        HighwayHudState empty_st;
+        check(!empty_st.is_playing && !empty_st.shm_tap_active && !empty_st.pitch_detected,
+              "Default HighwayHudState is stopped and un-pitched");
+        check(empty_st.comp_score_pct == 0.0 && empty_st.in_pocket_pct == 0.0 &&
+                  empty_st.input_peak_dbfs <= -90.0 && empty_st.di_peak_hold_dbfs <= -90.0,
+              "Default HighwayHudState contains zero fake telemetry");
+        HighwayRenderer::TunerSmoother sm;
+        check(sm.smooth_peak_dbfs <= -90.0, "TunerSmoother initializes peak below -90 dBFS");
+    }
+
+    // 6. Offscreen resized renders (860x1400 and 800x500) produce matte bars & crisp content
+    {
+        HighwayRenderer renderer;
+        OmarchyTheme theme = OmarchyTheme::loadDefaultOrUser();
+        RiffChart gtr = makeShowcaseGuitarChart();
+        HighwayHudState st;
+        std::vector<uint8_t> rgba_tall;
+        renderer.renderToRgbaBuffer(860, 1400, gtr, st, theme, rgba_tall);
+        check(rgba_tall.size() == 860u * 1400u * 4u, "860x1400 output buffer size exact");
+        // Top matte bar pixel (10,10) must differ from active center highway pixel
+        size_t top_i = (10u * 860u + 10u) * 4u;
+        size_t mid_i = (700u * 860u + 430u) * 4u;
+        int luma_diff = std::abs(int(rgba_tall[mid_i]) - int(rgba_tall[top_i])) +
+                        std::abs(int(rgba_tall[mid_i + 1]) - int(rgba_tall[top_i + 1])) +
+                        std::abs(int(rgba_tall[mid_i + 2]) - int(rgba_tall[top_i + 2]));
+        check(luma_diff > 10, "860x1400 renders clean dark matte bar separated from centered canvas");
+
+        std::vector<uint8_t> rgba_min;
+        renderer.renderToRgbaBuffer(800, 500, gtr, st, theme, rgba_min);
+        check(rgba_min.size() == 800u * 500u * 4u, "800x500 output buffer size exact");
+    }
+
+    std::printf("[PASS] 8. Stage 2 Letterbox, Hit-Test Inverse, PipeWire AUX, Enharmonics, Dropdown & Empty Defaults\n");
+}
+
 } // namespace
 
 int main() {
@@ -1230,6 +1326,7 @@ int main() {
     testCoachingOverlaysAndComperUi();
     testSelectDropdownsTunerAndUiAnimations();
     testSpacebarPassThroughAndHostStopSync();
+    testStage2UiScalingAndDefectFixes();
     std::printf("ALL TEST_GP_AND_UI CHECKS PASSED\n");
     return 0;
 }

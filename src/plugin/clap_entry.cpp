@@ -26,8 +26,11 @@
 #include "nova_riff_clap.h"
 
 #include <clap/clap.h>
+#include <clap/ext/draft/project-location.h>
+#include <clap/ext/draft/transport-control.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -40,11 +43,13 @@
 #include <thread>
 #include <vector>
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -251,6 +256,14 @@ struct IpcParsedRequest {
   std::string_view audits_raw;
   bool has_track_name = false;
   std::string track_name;
+  bool has_beat_pos = false;
+  double beat_pos = 0.0;
+  bool has_loop_dur = false;
+  double loop_dur = 16.0;
+  bool has_tempo = false;
+  double tempo = 120.0;
+  bool has_enabled = false;
+  bool enabled = true;
 };
 
 IpcParsedRequest parseIpcRequest(std::string_view line) {
@@ -294,6 +307,38 @@ IpcParsedRequest parseIpcRequest(std::string_view line) {
       size_t p = 0;
       if (parseJsonString(val_raw, p, req.track_name)) {
         req.has_track_name = true;
+      }
+    } else if (key == "position" || key == "start") {
+      char* endp = nullptr;
+      std::string tmp(val_raw);
+      const double v = std::strtod(tmp.c_str(), &endp);
+      if (endp && endp != tmp.c_str() && std::isfinite(v)) {
+        req.has_beat_pos = true;
+        req.beat_pos = v;
+      }
+    } else if (key == "duration" || key == "length") {
+      char* endp = nullptr;
+      std::string tmp(val_raw);
+      const double v = std::strtod(tmp.c_str(), &endp);
+      if (endp && endp != tmp.c_str() && std::isfinite(v) && v > 0.0) {
+        req.has_loop_dur = true;
+        req.loop_dur = v;
+      }
+    } else if (key == "tempo" || key == "bpm") {
+      char* endp = nullptr;
+      std::string tmp(val_raw);
+      const double v = std::strtod(tmp.c_str(), &endp);
+      if (endp && endp != tmp.c_str() && std::isfinite(v) && v >= 20.0 && v <= 400.0) {
+        req.has_tempo = true;
+        req.tempo = v;
+      }
+    } else if (key == "enabled") {
+      if (val_raw == "true") {
+        req.has_enabled = true;
+        req.enabled = true;
+      } else if (val_raw == "false") {
+        req.has_enabled = true;
+        req.enabled = false;
       }
     }
     skipWs(line, i);
@@ -431,18 +476,58 @@ void closeDetachedHighwayApp() noexcept {
   }
 }
 
+std::once_flag gMlockOnce;
+bool gMlockAttemptedOk = false;
+
+void tryLockAudioMemoryOnce() noexcept {
+  std::call_once(gMlockOnce, []() {
+    if (const char* dis = std::getenv("NOVA_DISABLE_MLOCK"); dis && std::strcmp(dis, "1") == 0) {
+      return;
+    }
+    struct rlimit rl {};
+    if (::getrlimit(RLIMIT_MEMLOCK, &rl) != 0) {
+      return;
+    }
+    // Only lock pages when realtime memlock headroom is generous (>= 256 MiB or unlimited)
+    constexpr rlim_t kMinMemlockBytes = 256u * 1024u * 1024u;
+    if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < kMinMemlockBytes) {
+      return;
+    }
+    if (::mlockall(MCL_CURRENT | MCL_FUTURE) == 0) {
+      gMlockAttemptedOk = true;
+    }
+  });
+}
+
 std::string resolveHighwayBinary() {
   const char* env_bin = std::getenv("NOVA_RIFF_APP_BIN");
   if (env_bin && env_bin[0] != '\0') return std::string(env_bin);
 
   const char* home = std::getenv("HOME");
   if (home && home[0] != '\0') {
-    const std::string candidates[] = {
-      std::string(home) + "/.local/bin/nova-riff-app",
-    };
-    for (const auto& c : candidates) {
-      if (::access(c.c_str(), X_OK) == 0) return c;
+    const std::string local_bin = std::string(home) + "/.local/bin/nova-riff-app";
+    if (::access(local_bin.c_str(), X_OK) == 0) return local_bin;
+  }
+
+  Dl_info dli{};
+  if (::dladdr(reinterpret_cast<const void*>(&resolveHighwayBinary), &dli) != 0 && dli.dli_fname) {
+    std::string self_path(dli.dli_fname);
+    const size_t slash = self_path.find_last_of('/');
+    if (slash != std::string::npos) {
+      const std::string dir = self_path.substr(0, slash);
+      const std::string siblings[] = {
+          dir + "/nova-riff-app",
+          dir + "/../bin/nova-riff-app",
+      };
+      for (const auto& s : siblings) {
+        if (::access(s.c_str(), X_OK) == 0) return s;
+      }
     }
+  }
+
+  const char* sys_bins[] = {"/usr/local/bin/nova-riff-app", "/usr/bin/nova-riff-app"};
+  for (const char* b : sys_bins) {
+    if (::access(b, X_OK) == 0) return std::string(b);
   }
   return "nova-riff-app";
 }
@@ -499,12 +584,66 @@ enum PortConfigId : clap_id {
   kPortConfigMono = 1,
 };
 
+enum ParamId : clap_id {
+  kParamInstrumentMode = 100,
+  kParamMidiOutEnable = 101,
+  kParamMidiSensitivity = 102,
+  kParamPitchBendRange = 103,
+  kParamDiResetPeak = 104,
+  kParamBypass = 105,
+  kParamRepeaterSpeedPct = 106,
+  kParamWaitForNote = 107,
+};
+
+constexpr uint32_t kParamCount = 8u;
+
+enum TransportReqKind : uint8_t {
+  kTrNone = 0,
+  kTrTogglePlay = 1,
+  kTrJump = 2,
+  kTrLoopRegion = 3,
+  kTrTempo = 4,
+  kTrEnableLoop = 5,
+};
+
+struct PendingTransportReq {
+  TransportReqKind kind = kTrNone;
+  double a = 0.0;
+  double b = 0.0;
+  bool flag = false;
+};
+
+struct DiMidiTracker {
+  bool note_active = false;
+  int16_t active_key = -1;
+  int32_t next_note_id = 1;
+  int32_t active_note_id = -1;
+  float env = 0.0f;
+  float prev_sample = 0.0f;
+  uint32_t samples_since_zc = 0;
+  float est_period_samples = 0.0f;
+  uint32_t hold_frames = 0;
+
+  void reset() noexcept {
+    note_active = false;
+    active_key = -1;
+    active_note_id = -1;
+    env = 0.0f;
+    prev_sample = 0.0f;
+    samples_since_zc = 0;
+    est_period_samples = 0.0f;
+    hold_frames = 0;
+  }
+};
+
 struct NovaRiffClapPlugin {
   clap_plugin_t plugin{};
   const clap_host_t* host = nullptr;
   const clap_host_state_t* host_state = nullptr;
   const clap_host_gui_t* host_gui = nullptr;
   const clap_host_track_info_t* host_track_info = nullptr;
+  const clap_host_params_t* host_params = nullptr;
+  const clap_host_transport_control_t* host_transport = nullptr;
 
   uint32_t instance_index = 0;
   uint32_t pid = 0;
@@ -520,15 +659,32 @@ struct NovaRiffClapPlugin {
   std::string chart_json;
   std::string audits_json;
   std::string track_name;
+  std::string project_name;
+  std::string project_id;
   std::string socket_path;
+  std::vector<PendingTransportReq> pending_transport;
   uint64_t local_chart_seq = 0;
   uint64_t local_audit_gen = 0;
 
-  // Strictly RT audio-thread owned live DI telemetry (zero locks, zero allocs)
+  // Lock-free atomic CLAP parameters (safe across main & RT audio threads)
+  std::array<std::atomic<double>, kParamCount> params{{
+      std::atomic<double>{0.0},   // kParamInstrumentMode: 0=Guitar, 1=Bass
+      std::atomic<double>{0.0},   // kParamMidiOutEnable: 0=Off, 1=On
+      std::atomic<double>{0.5},   // kParamMidiSensitivity: 0..1
+      std::atomic<double>{2.0},   // kParamPitchBendRange: 1..48 semitones
+      std::atomic<double>{0.0},   // kParamDiResetPeak: momentary 0/1
+      std::atomic<double>{0.0},   // kParamBypass: 0=Active, 1=Bypass
+      std::atomic<double>{100.0}, // kParamRepeaterSpeedPct: 25..125%
+      std::atomic<double>{0.0},   // kParamWaitForNote: 0=Off, 1=On
+  }};
+
+  // Strictly RT audio-thread owned live DI telemetry & MPE/MIDI emitter (zero locks, zero allocs)
   nova_riff::LiveDiState live_di_state{};
+  DiMidiTracker midi_tracker{};
   std::atomic<bool> reset_di_peak_req{false};
 
   std::atomic<bool> dirty_pending{false};
+  std::atomic<bool> transport_pending{false};
 
   // Off-RT AF_UNIX IPC server
   int server_fd = -1;
@@ -784,7 +940,10 @@ struct NovaRiffClapPlugin {
              ",\"riff_audits_bytes\":" + std::to_string(abytes) +
              ",\"audit_generation\":" + std::to_string(agen) +
              ",\"track_name\":\"" + escapeJsonString(track_name) +
-             "\",\"sock\":\"" + escapeJsonString(socket_path) + "\"}\n";
+             "\",\"project_name\":\"" + escapeJsonString(project_name) +
+             "\",\"project_id\":\"" + escapeJsonString(project_id) +
+             "\",\"mlock_ok\":" + (gMlockAttemptedOk ? "true" : "false") +
+             ",\"sock\":\"" + escapeJsonString(socket_path) + "\"}\n";
     }
 
     if (req.cmd == "get_riff_chart") {
@@ -948,6 +1107,38 @@ struct NovaRiffClapPlugin {
     if (req.cmd == "reset_di_peak") {
       reset_di_peak_req.store(true, std::memory_order_release);
       return "{\"ok\":true}\n";
+    }
+
+    // Native CLAP transport-control IPC bridge (drained safely on host main thread)
+    auto enqueueTransport = [&](TransportReqKind k, double a = 0.0, double b = 0.0, bool flag = false) -> std::string {
+      if (!host_transport) {
+        return "{\"ok\":false,\"error\":\"host_transport_control_unavailable\"}\n";
+      }
+      {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        pending_transport.push_back(PendingTransportReq{k, a, b, flag});
+      }
+      transport_pending.store(true, std::memory_order_release);
+      if (host && host->request_callback) {
+        host->request_callback(host);
+      }
+      return "{\"ok\":true,\"queued\":true}\n";
+    };
+
+    if (req.cmd == "transport_toggle_play") {
+      return enqueueTransport(kTrTogglePlay);
+    }
+    if (req.cmd == "transport_jump" && req.has_beat_pos) {
+      return enqueueTransport(kTrJump, req.beat_pos);
+    }
+    if (req.cmd == "transport_loop_region" && req.has_beat_pos && req.has_loop_dur) {
+      return enqueueTransport(kTrLoopRegion, req.beat_pos, req.loop_dur);
+    }
+    if (req.cmd == "transport_tempo" && req.has_tempo) {
+      return enqueueTransport(kTrTempo, req.tempo);
+    }
+    if (req.cmd == "transport_enable_loop" && req.has_enabled) {
+      return enqueueTransport(kTrEnableLoop, 0.0, 0.0, req.enabled);
     }
 
     return "{\"ok\":false,\"error\":\"unknown_cmd\"}\n";
@@ -1366,6 +1557,413 @@ const clap_plugin_track_info_t kExtTrackInfo = {
 };
 
 // ---------------------------------------------------------------------------
+// CLAP Extensions: Params, Remote Controls, Note Ports (MIDI/MPE), Project Location
+// ---------------------------------------------------------------------------
+
+struct ParamSpec {
+  clap_id id;
+  clap_param_info_flags flags;
+  const char* name;
+  const char* module;
+  double min_v;
+  double max_v;
+  double def_v;
+};
+
+constexpr std::array<ParamSpec, kParamCount> kParamSpecs = {{
+    {kParamInstrumentMode,
+     CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_ENUM | CLAP_PARAM_IS_AUTOMATABLE,
+     "Instrument Mode", "Setup", 0.0, 1.0, 0.0},
+    {kParamMidiOutEnable,
+     CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE,
+     "DI MIDI/MPE Out", "MIDI", 0.0, 1.0, 0.0},
+    {kParamMidiSensitivity,
+     CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_MODULATABLE,
+     "Onset Sensitivity", "MIDI", 0.0, 1.0, 0.5},
+    {kParamPitchBendRange,
+     CLAP_PARAM_IS_AUTOMATABLE,
+     "MPE Bend Range", "MIDI", 1.0, 48.0, 2.0},
+    {kParamDiResetPeak,
+     CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE,
+     "Reset DI Peak", "DI", 0.0, 1.0, 0.0},
+    {kParamBypass,
+     CLAP_PARAM_IS_BYPASS | CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE,
+     "Bypass", "General", 0.0, 1.0, 0.0},
+    {kParamRepeaterSpeedPct,
+     CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_MODULATABLE,
+     "Repeater Speed", "Practice", 25.0, 125.0, 100.0},
+    {kParamWaitForNote,
+     CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE,
+     "Wait For Note", "Practice", 0.0, 1.0, 0.0},
+}};
+
+int paramIndexById(clap_id param_id) noexcept {
+  for (uint32_t i = 0; i < kParamCount; ++i) {
+    if (kParamSpecs[i].id == param_id) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+double clampParamValue(int idx, double value) noexcept {
+  const auto& sp = kParamSpecs[static_cast<size_t>(idx)];
+  if (!std::isfinite(value)) return sp.def_v;
+  double v = std::clamp(value, sp.min_v, sp.max_v);
+  if ((sp.flags & CLAP_PARAM_IS_STEPPED) != 0u) {
+    v = std::floor(v + 0.5);
+  }
+  return v;
+}
+
+void applyParamEventRT(NovaRiffClapPlugin* self, const clap_event_param_value_t* ev) noexcept {
+  if (!self || !ev) return;
+  const int idx = paramIndexById(ev->param_id);
+  if (idx < 0) return;
+  const double v = clampParamValue(idx, ev->value);
+  self->params[static_cast<size_t>(idx)].store(v, std::memory_order_relaxed);
+  if (ev->param_id == kParamDiResetPeak && v >= 0.5) {
+    self->reset_di_peak_req.store(true, std::memory_order_release);
+    self->params[static_cast<size_t>(idx)].store(0.0, std::memory_order_relaxed);
+  }
+}
+
+void processParamInputEvents(NovaRiffClapPlugin* self, const clap_input_events_t* in_events) noexcept {
+  if (!self || !in_events || !in_events->size || !in_events->get) return;
+  const uint32_t n = in_events->size(in_events);
+  for (uint32_t i = 0; i < n; ++i) {
+    const clap_event_header_t* hdr = in_events->get(in_events, i);
+    if (!hdr || hdr->space_id != CLAP_CORE_EVENT_SPACE_ID) continue;
+    if (hdr->type == CLAP_EVENT_PARAM_VALUE && hdr->size >= sizeof(clap_event_param_value_t)) {
+      applyParamEventRT(self, reinterpret_cast<const clap_event_param_value_t*>(hdr));
+    }
+  }
+}
+
+uint32_t CLAP_ABI paramsCount(const clap_plugin_t* /*plugin*/) {
+  return kParamCount;
+}
+
+bool CLAP_ABI paramsGetInfo(const clap_plugin_t* /*plugin*/,
+                            uint32_t param_index,
+                            clap_param_info_t* param_info) {
+  if (!param_info || param_index >= kParamCount) return false;
+  const auto& sp = kParamSpecs[param_index];
+  std::memset(param_info, 0, sizeof(*param_info));
+  param_info->id = sp.id;
+  param_info->flags = sp.flags;
+  param_info->cookie = nullptr;
+  std::snprintf(param_info->name, sizeof(param_info->name), "%s", sp.name);
+  std::snprintf(param_info->module, sizeof(param_info->module), "%s", sp.module);
+  param_info->min_value = sp.min_v;
+  param_info->max_value = sp.max_v;
+  param_info->default_value = sp.def_v;
+  return true;
+}
+
+bool CLAP_ABI paramsGetValue(const clap_plugin_t* plugin, clap_id param_id, double* out_value) {
+  auto* self = asSelf(plugin);
+  if (!self || !out_value) return false;
+  const int idx = paramIndexById(param_id);
+  if (idx < 0) return false;
+  *out_value = self->params[static_cast<size_t>(idx)].load(std::memory_order_relaxed);
+  return true;
+}
+
+bool CLAP_ABI paramsValueToText(const clap_plugin_t* /*plugin*/,
+                                clap_id param_id,
+                                double value,
+                                char* out_buffer,
+                                uint32_t out_buffer_capacity) {
+  if (!out_buffer || out_buffer_capacity == 0) return false;
+  switch (param_id) {
+    case kParamInstrumentMode:
+      std::snprintf(out_buffer, out_buffer_capacity, "%s", value >= 0.5 ? "Bass" : "Guitar");
+      return true;
+    case kParamMidiOutEnable:
+    case kParamBypass:
+    case kParamWaitForNote:
+      std::snprintf(out_buffer, out_buffer_capacity, "%s", value >= 0.5 ? "On" : "Off");
+      return true;
+    case kParamDiResetPeak:
+      std::snprintf(out_buffer, out_buffer_capacity, "%s", value >= 0.5 ? "Reset" : "Idle");
+      return true;
+    case kParamMidiSensitivity:
+      std::snprintf(out_buffer, out_buffer_capacity, "%.0f%%", std::clamp(value, 0.0, 1.0) * 100.0);
+      return true;
+    case kParamPitchBendRange:
+      std::snprintf(out_buffer, out_buffer_capacity, "%.1f st", std::clamp(value, 1.0, 48.0));
+      return true;
+    case kParamRepeaterSpeedPct:
+      std::snprintf(out_buffer, out_buffer_capacity, "%.0f%%", std::clamp(value, 25.0, 125.0));
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool CLAP_ABI paramsTextToValue(const clap_plugin_t* /*plugin*/,
+                                clap_id param_id,
+                                const char* param_value_text,
+                                double* out_value) {
+  if (!param_value_text || !out_value) return false;
+  const int idx = paramIndexById(param_id);
+  if (idx < 0) return false;
+  std::string_view sv(param_value_text);
+  if (param_id == kParamInstrumentMode) {
+    if (sv == "Bass" || sv == "bass" || sv == "1") { *out_value = 1.0; return true; }
+    if (sv == "Guitar" || sv == "guitar" || sv == "0") { *out_value = 0.0; return true; }
+    return false;
+  }
+  if (sv == "On" || sv == "on" || sv == "true" || sv == "Reset") {
+    *out_value = 1.0;
+    return true;
+  }
+  if (sv == "Off" || sv == "off" || sv == "false" || sv == "Idle") {
+    *out_value = 0.0;
+    return true;
+  }
+  char* endp = nullptr;
+  const double parsed = std::strtod(param_value_text, &endp);
+  if (!endp || endp == param_value_text || !std::isfinite(parsed)) return false;
+  if (param_id == kParamMidiSensitivity && sv.find('%') != std::string_view::npos) {
+    *out_value = clampParamValue(idx, parsed / 100.0);
+  } else {
+    *out_value = clampParamValue(idx, parsed);
+  }
+  return true;
+}
+
+void CLAP_ABI paramsFlush(const clap_plugin_t* plugin,
+                          const clap_input_events_t* in,
+                          const clap_output_events_t* /*out*/) {
+  processParamInputEvents(asSelf(plugin), in);
+}
+
+const clap_plugin_params_t kExtParams = {
+    paramsCount,
+    paramsGetInfo,
+    paramsGetValue,
+    paramsValueToText,
+    paramsTextToValue,
+    paramsFlush,
+};
+
+uint32_t CLAP_ABI remoteControlsCount(const clap_plugin_t* /*plugin*/) {
+  return 1u;
+}
+
+bool CLAP_ABI remoteControlsGet(const clap_plugin_t* /*plugin*/,
+                                uint32_t page_index,
+                                clap_remote_controls_page_t* page) {
+  if (!page || page_index != 0u) return false;
+  std::memset(page, 0, sizeof(*page));
+  std::snprintf(page->section_name, sizeof(page->section_name), "NOVA Riff");
+  page->page_id = 0u;
+  std::snprintf(page->page_name, sizeof(page->page_name), "Main Controls");
+  for (uint32_t i = 0; i < CLAP_REMOTE_CONTROLS_COUNT; ++i) {
+    page->param_ids[i] = (i < kParamCount) ? kParamSpecs[i].id : CLAP_INVALID_ID;
+  }
+  page->is_for_preset = false;
+  return true;
+}
+
+const clap_plugin_remote_controls_t kExtRemoteControls = {
+    remoteControlsCount,
+    remoteControlsGet,
+};
+
+uint32_t CLAP_ABI notePortsCount(const clap_plugin_t* /*plugin*/, bool is_input) {
+  return is_input ? 0u : 1u;
+}
+
+bool CLAP_ABI notePortsGet(const clap_plugin_t* /*plugin*/,
+                           uint32_t index,
+                           bool is_input,
+                           clap_note_port_info_t* info) {
+  if (!info || is_input || index != 0u) return false;
+  std::memset(info, 0, sizeof(*info));
+  info->id = 0u;
+  info->supported_dialects =
+      CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI_MPE | CLAP_NOTE_DIALECT_MIDI;
+  info->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+  std::snprintf(info->name, sizeof(info->name), "DI to MIDI/MPE");
+  return true;
+}
+
+const clap_plugin_note_ports_t kExtNotePorts = {
+    notePortsCount,
+    notePortsGet,
+};
+
+void CLAP_ABI projectLocationSet(const clap_plugin_t* plugin,
+                                 const clap_project_location_element_t* path,
+                                 uint32_t num_elements) {
+  auto* self = asSelf(plugin);
+  if (!self || !path || num_elements == 0u) return;
+
+  std::string new_proj_name;
+  std::string new_proj_id;
+  std::string new_track_name;
+
+  for (uint32_t i = 0; i < num_elements; ++i) {
+    const auto& el = path[i];
+    if (el.kind == CLAP_PROJECT_LOCATION_PROJECT) {
+      if (el.name[0] != '\0') new_proj_name = el.name;
+      if (el.id[0] != '\0') new_proj_id = el.id;
+    } else if (el.kind == CLAP_PROJECT_LOCATION_TRACK) {
+      if (el.name[0] != '\0') new_track_name = el.name;
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(self->state_mutex);
+  bool changed = false;
+  if (!new_proj_name.empty()) self->project_name = std::move(new_proj_name);
+  if (!new_proj_id.empty()) self->project_id = std::move(new_proj_id);
+  if (!new_track_name.empty() && self->track_name != new_track_name) {
+    if (new_track_name.size() >= 128) new_track_name.resize(127);
+    self->track_name = std::move(new_track_name);
+    changed = true;
+  }
+  if (changed) {
+    self->publishToShmLocked(/*publish_chart=*/false);
+  }
+}
+
+const clap_plugin_project_location_t kExtProjectLocation = {
+    projectLocationSet,
+};
+
+// Strictly RT zero-alloc DI -> CLAP Note + Note Expression (MPE) emitter scaffolding.
+// Active ONLY when kParamMidiOutEnable >= 0.5 and plugin is not bypassed.
+void emitDiMidiScaffoldingRT(NovaRiffClapPlugin* self,
+                             const float* ch0,
+                             uint32_t frames,
+                             const clap_output_events_t* out_events) noexcept {
+  if (!self || !ch0 || frames == 0u || !out_events || !out_events->try_push) return;
+  const bool enabled = self->params[1].load(std::memory_order_relaxed) >= 0.5;
+  const bool bypassed = self->params[5].load(std::memory_order_relaxed) >= 0.5;
+  DiMidiTracker& mt = self->midi_tracker;
+
+  if (!enabled || bypassed) {
+    if (mt.note_active) {
+      clap_event_note_t off{};
+      off.header.size = sizeof(off);
+      off.header.time = 0u;
+      off.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+      off.header.type = CLAP_EVENT_NOTE_OFF;
+      off.note_id = mt.active_note_id;
+      off.port_index = 0;
+      off.channel = 0;
+      off.key = mt.active_key;
+      off.velocity = 0.0;
+      (void)out_events->try_push(out_events, &off.header);
+      mt.reset();
+    }
+    return;
+  }
+
+  const float sens = static_cast<float>(std::clamp(self->params[2].load(std::memory_order_relaxed), 0.0, 1.0));
+  const bool is_bass = self->params[0].load(std::memory_order_relaxed) >= 0.5;
+  const float open_thresh = 0.045f - 0.032f * sens;   // higher sens -> lower onset threshold
+  const float close_thresh = open_thresh * 0.45f;
+  const float sr = static_cast<float>(std::max<uint32_t>(8000u, self->sample_rate));
+  const float min_f = is_bass ? 35.0f : 72.0f;
+  const float max_f = is_bass ? 420.0f : 1200.0f;
+  const uint32_t min_p = static_cast<uint32_t>(sr / max_f);
+  const uint32_t max_p = static_cast<uint32_t>(sr / min_f);
+
+  float peak = 0.0f;
+  for (uint32_t i = 0; i < frames; ++i) {
+    const float s = ch0[i];
+    const float a = std::fabs(s);
+    if (a > peak) peak = a;
+    mt.env = 0.96f * mt.env + 0.04f * a;
+    ++mt.samples_since_zc;
+    if (mt.prev_sample <= 0.0f && s > 0.0f) {
+      if (mt.samples_since_zc >= min_p && mt.samples_since_zc <= max_p) {
+        const float obs = static_cast<float>(mt.samples_since_zc);
+        mt.est_period_samples = (mt.est_period_samples <= 0.0f)
+                                    ? obs
+                                    : (0.75f * mt.est_period_samples + 0.25f * obs);
+      }
+      mt.samples_since_zc = 0;
+    }
+    mt.prev_sample = s;
+  }
+
+  if (!mt.note_active && mt.env >= open_thresh && mt.est_period_samples >= static_cast<float>(min_p)) {
+    const double hz = static_cast<double>(sr) / static_cast<double>(mt.est_period_samples);
+    const double cont_midi = 69.0 + 12.0 * std::log2(std::max(1.0, hz) / 440.0);
+    const int16_t key = static_cast<int16_t>(std::clamp(static_cast<int>(std::llround(cont_midi)), 24, 96));
+    mt.active_key = key;
+    mt.active_note_id = mt.next_note_id++;
+    if (mt.next_note_id <= 0) mt.next_note_id = 1;
+    mt.note_active = true;
+    mt.hold_frames = 0;
+
+    clap_event_note_t on{};
+    on.header.size = sizeof(on);
+    on.header.time = 0u;
+    on.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    on.header.type = CLAP_EVENT_NOTE_ON;
+    on.note_id = mt.active_note_id;
+    on.port_index = 0;
+    on.channel = 0;
+    on.key = key;
+    on.velocity = std::clamp(static_cast<double>(peak) * 1.4, 0.15, 1.0);
+    (void)out_events->try_push(out_events, &on.header);
+  } else if (mt.note_active) {
+    mt.hold_frames += frames;
+    if (mt.env < close_thresh && mt.hold_frames >= static_cast<uint32_t>(sr * 0.03f)) {
+      clap_event_note_t off{};
+      off.header.size = sizeof(off);
+      off.header.time = frames - 1u;
+      off.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+      off.header.type = CLAP_EVENT_NOTE_OFF;
+      off.note_id = mt.active_note_id;
+      off.port_index = 0;
+      off.channel = 0;
+      off.key = mt.active_key;
+      off.velocity = 0.0;
+      (void)out_events->try_push(out_events, &off.header);
+      mt.note_active = false;
+      mt.active_key = -1;
+      mt.active_note_id = -1;
+    } else if (mt.est_period_samples >= static_cast<float>(min_p)) {
+      const double hz = static_cast<double>(sr) / static_cast<double>(mt.est_period_samples);
+      const double cont_midi = 69.0 + 12.0 * std::log2(std::max(1.0, hz) / 440.0);
+      const double bend_range = std::clamp(self->params[3].load(std::memory_order_relaxed), 1.0, 48.0);
+      const double tuning = std::clamp(cont_midi - static_cast<double>(mt.active_key), -bend_range, bend_range);
+
+      clap_event_note_expression_t expr_tune{};
+      expr_tune.header.size = sizeof(expr_tune);
+      expr_tune.header.time = 0u;
+      expr_tune.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+      expr_tune.header.type = CLAP_EVENT_NOTE_EXPRESSION;
+      expr_tune.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
+      expr_tune.note_id = mt.active_note_id;
+      expr_tune.port_index = 0;
+      expr_tune.channel = 0;
+      expr_tune.key = mt.active_key;
+      expr_tune.value = tuning;
+      (void)out_events->try_push(out_events, &expr_tune.header);
+
+      clap_event_note_expression_t expr_press{};
+      expr_press.header.size = sizeof(expr_press);
+      expr_press.header.time = 0u;
+      expr_press.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+      expr_press.header.type = CLAP_EVENT_NOTE_EXPRESSION;
+      expr_press.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE;
+      expr_press.note_id = mt.active_note_id;
+      expr_press.port_index = 0;
+      expr_press.channel = 0;
+      expr_press.key = mt.active_key;
+      expr_press.value = std::clamp(static_cast<double>(mt.env) * 2.2, 0.0, 1.0);
+      (void)out_events->try_push(out_events, &expr_press.header);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Core CLAP Plugin Callbacks
 // ---------------------------------------------------------------------------
 
@@ -1384,6 +1982,10 @@ bool CLAP_ABI pluginInit(const clap_plugin_t* plugin) {
       self->host_track_info = static_cast<const clap_host_track_info_t*>(
           self->host->get_extension(self->host, CLAP_EXT_TRACK_INFO_COMPAT));
     }
+    self->host_params = static_cast<const clap_host_params_t*>(
+        self->host->get_extension(self->host, CLAP_EXT_PARAMS));
+    self->host_transport = static_cast<const clap_host_transport_control_t*>(
+        self->host->get_extension(self->host, CLAP_EXT_TRANSPORT_CONTROL));
   }
 
   (void)self->mapSharedMemory();
@@ -1411,6 +2013,8 @@ bool CLAP_ABI pluginActivate(const clap_plugin_t* plugin,
   self->max_frames = max_frames_count;
   self->running_sample_pos = 0;
   nova_riff::reset_live_di_state(self->live_di_state, sample_rate);
+  self->midi_tracker.reset();
+  tryLockAudioMemoryOnce();
 
   if (NovaRiffShm* shm = self->shm) {
     shm->sample_rate.store(self->sample_rate, std::memory_order_relaxed);
@@ -1465,6 +2069,7 @@ void CLAP_ABI pluginReset(const clap_plugin_t* plugin) {
   if (auto* self = asSelf(plugin)) {
     self->running_sample_pos = 0;
     nova_riff::reset_live_di_state(self->live_di_state, static_cast<double>(self->sample_rate));
+    self->midi_tracker.reset();
   }
 }
 
@@ -1478,16 +2083,19 @@ clap_process_status CLAP_ABI pluginProcess(const clap_plugin_t* plugin,
 
   const uint32_t frames = process->frames_count;
 
-  // Locate transport (process->transport or latest CLAP_EVENT_TRANSPORT in in_events)
+  // Locate transport and process automation parameter events cleanly on RT thread
   const clap_event_transport_t* tr = process->transport;
   if (process->in_events && process->in_events->size && process->in_events->get) {
     const uint32_t nev = process->in_events->size(process->in_events);
     for (uint32_t e = 0; e < nev; ++e) {
       const clap_event_header_t* hdr = process->in_events->get(process->in_events, e);
-      if (hdr && hdr->space_id == CLAP_CORE_EVENT_SPACE_ID &&
-          hdr->type == CLAP_EVENT_TRANSPORT &&
+      if (!hdr || hdr->space_id != CLAP_CORE_EVENT_SPACE_ID) continue;
+      if (hdr->type == CLAP_EVENT_TRANSPORT &&
           hdr->size >= sizeof(clap_event_transport_t)) {
         tr = reinterpret_cast<const clap_event_transport_t*>(hdr);
+      } else if (hdr->type == CLAP_EVENT_PARAM_VALUE &&
+                 hdr->size >= sizeof(clap_event_param_value_t)) {
+        applyParamEventRT(self, reinterpret_cast<const clap_event_param_value_t*>(hdr));
       }
     }
   }
@@ -1640,6 +2248,18 @@ clap_process_status CLAP_ABI pluginProcess(const clap_plugin_t* plugin,
 
   self->running_sample_pos += static_cast<int64_t>(frames);
 
+  // Optional zero-jitter DI -> CLAP Note + Note Expression (MPE) emitter scaffolding
+  if (frames > 0 && process->out_events) {
+    if (has_in && process->audio_inputs[0].channel_count > 0 &&
+        process->audio_inputs[0].data32 && process->audio_inputs[0].data32[0] &&
+        (process->audio_inputs[0].constant_mask & 1ULL) == 0ULL) {
+      emitDiMidiScaffoldingRT(self, process->audio_inputs[0].data32[0], frames, process->out_events);
+    } else if (self->midi_tracker.note_active) {
+      float z = 0.0f;
+      emitDiMidiScaffoldingRT(self, &z, 1u, process->out_events);
+    }
+  }
+
   // 2. Bit-transparent zero-latency dry DI pass-through (exact 0.0 diff for stereo & mono)
   if (has_out && frames > 0) {
     clap_audio_buffer_t& out = process->audio_outputs[0];
@@ -1723,6 +2343,13 @@ const void* CLAP_ABI pluginGetExtension(const clap_plugin_t* /*plugin*/, const c
       std::strcmp(id, CLAP_EXT_TRACK_INFO_COMPAT) == 0) {
     return &kExtTrackInfo;
   }
+  if (std::strcmp(id, CLAP_EXT_PARAMS) == 0) return &kExtParams;
+  if (std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS) == 0 ||
+      std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0) {
+    return &kExtRemoteControls;
+  }
+  if (std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &kExtNotePorts;
+  if (std::strcmp(id, CLAP_EXT_PROJECT_LOCATION) == 0) return &kExtProjectLocation;
   return nullptr;
 }
 
@@ -1732,6 +2359,53 @@ void CLAP_ABI pluginOnMainThread(const clap_plugin_t* plugin) {
   if (self->dirty_pending.exchange(false, std::memory_order_acq_rel)) {
     if (self->host_state && self->host_state->mark_dirty) {
       self->host_state->mark_dirty(self->host);
+    }
+  }
+  if (self->transport_pending.exchange(false, std::memory_order_acq_rel)) {
+    std::vector<PendingTransportReq> batch;
+    {
+      std::lock_guard<std::mutex> lock(self->state_mutex);
+      batch.swap(self->pending_transport);
+    }
+    if (self->host_transport && self->host) {
+      for (const auto& req : batch) {
+        switch (req.kind) {
+          case kTrTogglePlay:
+            if (self->host_transport->request_toggle_play) {
+              self->host_transport->request_toggle_play(self->host);
+            }
+            break;
+          case kTrJump:
+            if (self->host_transport->request_jump) {
+              const clap_beattime bt = static_cast<clap_beattime>(
+                  std::llround(req.a * static_cast<double>(CLAP_BEATTIME_FACTOR)));
+              self->host_transport->request_jump(self->host, bt);
+            }
+            break;
+          case kTrLoopRegion:
+            if (self->host_transport->request_loop_region) {
+              const clap_beattime st = static_cast<clap_beattime>(
+                  std::llround(req.a * static_cast<double>(CLAP_BEATTIME_FACTOR)));
+              const clap_beattime dur = static_cast<clap_beattime>(
+                  std::llround(req.b * static_cast<double>(CLAP_BEATTIME_FACTOR)));
+              self->host_transport->request_loop_region(self->host, st, dur);
+            }
+            break;
+          case kTrTempo:
+            if (self->host_transport->request_tempo) {
+              self->host_transport->request_tempo(self->host, req.a);
+            }
+            break;
+          case kTrEnableLoop:
+            if (self->host_transport->request_enable_loop) {
+              self->host_transport->request_enable_loop(self->host, req.flag);
+            }
+            break;
+          case kTrNone:
+          default:
+            break;
+        }
+      }
     }
   }
 }

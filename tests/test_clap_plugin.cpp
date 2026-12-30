@@ -25,6 +25,8 @@
 #include "nova_riff_clap.h"
 
 #include <clap/clap.h>
+#include <clap/ext/draft/project-location.h>
+#include <clap/ext/draft/transport-control.h>
 
 #include <algorithm>
 #include <atomic>
@@ -76,10 +78,13 @@ struct MockHostContext {
   clap_host_t host{};
   clap_host_state_t host_state{};
   clap_host_gui_t host_gui{};
+  clap_host_transport_control_t host_transport{};
   std::atomic<int> request_callback_count{0};
   std::atomic<int> mark_dirty_count{0};
   std::atomic<int> request_restart_count{0};
   std::atomic<int> request_process_count{0};
+  std::atomic<int> toggle_play_count{0};
+  std::atomic<int> loop_region_count{0};
 
   static MockHostContext* fromHost(const clap_host_t* h) noexcept {
     return h ? static_cast<MockHostContext*>(h->host_data) : nullptr;
@@ -90,6 +95,7 @@ struct MockHostContext {
     if (!ctx || !ext_id) return nullptr;
     if (std::strcmp(ext_id, CLAP_EXT_STATE) == 0) return &ctx->host_state;
     if (std::strcmp(ext_id, CLAP_EXT_GUI) == 0) return &ctx->host_gui;
+    if (std::strcmp(ext_id, CLAP_EXT_TRANSPORT_CONTROL) == 0) return &ctx->host_transport;
     return nullptr;
   }
 
@@ -108,6 +114,24 @@ struct MockHostContext {
   static void CLAP_ABI markDirty(const clap_host_t* h) {
     if (auto* ctx = fromHost(h)) ctx->mark_dirty_count.fetch_add(1);
   }
+
+  static void CLAP_ABI trStart(const clap_host_t*) {}
+  static void CLAP_ABI trStop(const clap_host_t*) {}
+  static void CLAP_ABI trContinue(const clap_host_t*) {}
+  static void CLAP_ABI trPause(const clap_host_t*) {}
+  static void CLAP_ABI trTogglePlay(const clap_host_t* h) {
+    if (auto* ctx = fromHost(h)) ctx->toggle_play_count.fetch_add(1);
+  }
+  static void CLAP_ABI trJump(const clap_host_t*, clap_beattime) {}
+  static void CLAP_ABI trLoopRegion(const clap_host_t* h, clap_beattime, clap_beattime) {
+    if (auto* ctx = fromHost(h)) ctx->loop_region_count.fetch_add(1);
+  }
+  static void CLAP_ABI trToggleLoop(const clap_host_t*) {}
+  static void CLAP_ABI trEnableLoop(const clap_host_t*, bool) {}
+  static void CLAP_ABI trRecord(const clap_host_t*, bool) {}
+  static void CLAP_ABI trToggleRecord(const clap_host_t*) {}
+  static void CLAP_ABI trTempo(const clap_host_t*, double) {}
+  static void CLAP_ABI trTimeSig(const clap_host_t*, uint16_t, uint16_t) {}
 
   static void CLAP_ABI guiResizeHintsChanged(const clap_host_t*) {}
   static bool CLAP_ABI guiRequestResize(const clap_host_t*, uint32_t, uint32_t) { return true; }
@@ -129,11 +153,55 @@ struct MockHostContext {
 
     host_state.mark_dirty = markDirty;
 
+    host_transport.request_start = trStart;
+    host_transport.request_stop = trStop;
+    host_transport.request_continue = trContinue;
+    host_transport.request_pause = trPause;
+    host_transport.request_toggle_play = trTogglePlay;
+    host_transport.request_jump = trJump;
+    host_transport.request_loop_region = trLoopRegion;
+    host_transport.request_toggle_loop = trToggleLoop;
+    host_transport.request_enable_loop = trEnableLoop;
+    host_transport.request_record = trRecord;
+    host_transport.request_toggle_record = trToggleRecord;
+    host_transport.request_tempo = trTempo;
+    host_transport.request_time_signature = trTimeSig;
+
     host_gui.resize_hints_changed = guiResizeHintsChanged;
     host_gui.request_resize = guiRequestResize;
     host_gui.request_show = guiRequestShow;
     host_gui.request_hide = guiRequestHide;
     host_gui.closed = guiClosed;
+  }
+};
+
+struct OutputEventCapture {
+  std::vector<uint16_t> types;
+  std::vector<int32_t> expr_ids;
+
+  static bool CLAP_ABI tryPushCb(const clap_output_events_t* list,
+                                 const clap_event_header_t* event) {
+    auto* self = static_cast<OutputEventCapture*>(list->ctx);
+    if (!self || !event) return false;
+    self->types.push_back(event->type);
+    if (event->type == CLAP_EVENT_NOTE_EXPRESSION &&
+        event->size >= sizeof(clap_event_note_expression_t)) {
+      const auto* ne = reinterpret_cast<const clap_event_note_expression_t*>(event);
+      self->expr_ids.push_back(ne->expression_id);
+    }
+    return true;
+  }
+};
+
+struct SingleInputEventList {
+  const clap_event_header_t* ev = nullptr;
+  static uint32_t CLAP_ABI sizeCb(const clap_input_events_t* list) {
+    auto* self = static_cast<const SingleInputEventList*>(list->ctx);
+    return (self && self->ev) ? 1u : 0u;
+  }
+  static const clap_event_header_t* CLAP_ABI getCb(const clap_input_events_t* list, uint32_t idx) {
+    auto* self = static_cast<const SingleInputEventList*>(list->ctx);
+    return (self && idx == 0u) ? self->ev : nullptr;
   }
 };
 
@@ -327,10 +395,55 @@ int main(int argc, char** argv) {
       static_cast<const clap_plugin_state_t*>(plugin->get_extension(plugin, CLAP_EXT_STATE));
   const auto* ext_gui =
       static_cast<const clap_plugin_gui_t*>(plugin->get_extension(plugin, CLAP_EXT_GUI));
+  const auto* ext_params =
+      static_cast<const clap_plugin_params_t*>(plugin->get_extension(plugin, CLAP_EXT_PARAMS));
+  const auto* ext_rc = static_cast<const clap_plugin_remote_controls_t*>(
+      plugin->get_extension(plugin, CLAP_EXT_REMOTE_CONTROLS));
+  const auto* ext_note_ports = static_cast<const clap_plugin_note_ports_t*>(
+      plugin->get_extension(plugin, CLAP_EXT_NOTE_PORTS));
+  const auto* ext_proj_loc = static_cast<const clap_plugin_project_location_t*>(
+      plugin->get_extension(plugin, CLAP_EXT_PROJECT_LOCATION));
 
   REQUIRE_TRUE(ext_ports != nullptr && ext_ports_cfg != nullptr && ext_state != nullptr &&
-                   ext_gui != nullptr,
-               "missing required CLAP extensions");
+                   ext_gui != nullptr && ext_params != nullptr && ext_rc != nullptr &&
+                   ext_note_ports != nullptr && ext_proj_loc != nullptr,
+               "missing required CLAP extensions (incl. params/remote-controls/note-ports/project-location)");
+
+  // Verify clap.params + clap.remote-controls + clap.note-ports + clap.project-location
+  REQUIRE_TRUE(ext_params->count(plugin) == 8u, "expected 8 CLAP parameters");
+  clap_param_info_t pinfo{};
+  REQUIRE_TRUE(ext_params->get_info(plugin, 1u, &pinfo) && pinfo.id == 101u,
+               "param index 1 should be DI MIDI/MPE Out (101)");
+  char ptxt[64] = {};
+  REQUIRE_TRUE(ext_params->value_to_text(plugin, 100u, 1.0, ptxt, sizeof(ptxt)) &&
+                   std::strcmp(ptxt, "Bass") == 0,
+               "Instrument Mode value_to_text(1.0) must be Bass");
+  double pval = -1.0;
+  REQUIRE_TRUE(ext_params->text_to_value(plugin, 100u, "Bass", &pval) && pval == 1.0,
+               "Instrument Mode text_to_value('Bass') must be 1.0");
+
+  REQUIRE_TRUE(ext_rc->count(plugin) == 1u, "expected 1 remote controls page");
+  clap_remote_controls_page_t rc_page{};
+  REQUIRE_TRUE(ext_rc->get(plugin, 0u, &rc_page) && rc_page.param_ids[0] == 100u &&
+                   rc_page.param_ids[7] == 107u,
+               "remote controls page must map all 8 params");
+
+  REQUIRE_TRUE(ext_note_ports->count(plugin, true) == 0u &&
+                   ext_note_ports->count(plugin, false) == 1u,
+               "expected 0 input note ports and 1 output MIDI/MPE port");
+  clap_note_port_info_t npi{};
+  REQUIRE_TRUE(ext_note_ports->get(plugin, 0u, false, &npi) &&
+                   (npi.supported_dialects & CLAP_NOTE_DIALECT_CLAP) != 0u &&
+                   (npi.supported_dialects & CLAP_NOTE_DIALECT_MIDI_MPE) != 0u,
+               "note output port must advertise CLAP + MIDI_MPE dialects");
+
+  clap_project_location_element_t loc_path[2]{};
+  loc_path[0].kind = CLAP_PROJECT_LOCATION_PROJECT;
+  std::snprintf(loc_path[0].name, sizeof(loc_path[0].name), "Stage2TestProj");
+  std::snprintf(loc_path[0].id, sizeof(loc_path[0].id), "proj-stage2-01");
+  loc_path[1].kind = CLAP_PROJECT_LOCATION_TRACK;
+  std::snprintf(loc_path[1].name, sizeof(loc_path[1].name), "Live Bass");
+  ext_proj_loc->set(plugin, loc_path, 2u);
 
   clap_audio_port_info_t port_in{};
   clap_audio_port_info_t port_out{};
@@ -526,8 +639,72 @@ int main(int argc, char** argv) {
                    info_before.find("\"plugin_id\":\"io.github.calebhat.nova-riff\"") !=
                        std::string::npos &&
                    info_before.find("\"has_riff_chart\":false") != std::string::npos &&
-                   info_before.find("\"track_name\":\"Live Guitar\"") != std::string::npos,
+                   info_before.find("\"track_name\":\"Live Guitar\"") != std::string::npos &&
+                   info_before.find("\"project_name\":\"Stage2TestProj\"") != std::string::npos &&
+                   info_before.find("\"project_id\":\"proj-stage2-01\"") != std::string::npos,
                "get_info before chart unexpected: " + info_before);
+
+  // Verify clap.transport-control IPC bridge queues and executes on_main_thread()
+  const std::string tr_tog = sendIpcCommand(sock_path_1, "{\"cmd\":\"transport_toggle_play\"}");
+  const std::string tr_lp = sendIpcCommand(
+      sock_path_1, "{\"cmd\":\"transport_loop_region\",\"start\":8.0,\"duration\":16.0}");
+  REQUIRE_TRUE(tr_tog.find("\"queued\":true") != std::string::npos &&
+                   tr_lp.find("\"queued\":true") != std::string::npos,
+               "transport-control IPC commands should queue cleanly");
+  plugin->on_main_thread(plugin);
+  REQUIRE_TRUE(host_ctx.toggle_play_count.load() == 1 && host_ctx.loop_region_count.load() == 1,
+               "on_main_thread must drain queued transport-control requests");
+  // Reset request_callback_count expectation before set_riff_chart check below
+  host_ctx.request_callback_count.store(0);
+
+  // Verify optional DI -> CLAP Note + Note Expression (MPE) emission scaffolding
+  clap_event_param_value_t en_midi{};
+  en_midi.header.size = sizeof(en_midi);
+  en_midi.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+  en_midi.header.type = CLAP_EVENT_PARAM_VALUE;
+  en_midi.param_id = 101u;
+  en_midi.value = 1.0;
+  SingleInputEventList in_ev_wrap{&en_midi.header};
+  clap_input_events_t in_ev_list{&in_ev_wrap, SingleInputEventList::sizeCb, SingleInputEventList::getCb};
+  OutputEventCapture out_cap{};
+  clap_output_events_t out_ev_list{&out_cap, OutputEventCapture::tryPushCb};
+  ext_params->flush(plugin, &in_ev_list, &out_ev_list);
+  REQUIRE_TRUE(ext_params->get_value(plugin, 101u, &pval) && pval == 1.0,
+               "params->flush must enable DI MIDI/MPE Out");
+
+  REQUIRE_TRUE(plugin->activate(plugin, 48000.0, 1, 512), "activate for MIDI scaffolding failed");
+  REQUIRE_TRUE(plugin->start_processing(plugin), "start_processing for MIDI scaffolding failed");
+  std::vector<float> tone_l(512), tone_out(512);
+  for (uint32_t i = 0; i < 512; ++i) {
+    tone_l[i] = 0.55f * std::sin(2.0f * 3.14159265f * 110.0f * (static_cast<float>(i) / 48000.0f));
+  }
+  float* t_in_p[1] = {tone_l.data()};
+  float* t_out_p[1] = {tone_out.data()};
+  clap_audio_buffer_t t_in{t_in_p, nullptr, 1, 0, 0};
+  clap_audio_buffer_t t_out{t_out_p, nullptr, 1, 0, 0};
+  clap_process_t t_proc{};
+  t_proc.frames_count = 512;
+  t_proc.transport = &transport;
+  t_proc.audio_inputs = &t_in;
+  t_proc.audio_outputs = &t_out;
+  t_proc.audio_inputs_count = 1;
+  t_proc.audio_outputs_count = 1;
+  t_proc.out_events = &out_ev_list;
+  for (int blk = 0; blk < 4; ++blk) {
+    REQUIRE_TRUE(plugin->process(plugin, &t_proc) == CLAP_PROCESS_CONTINUE, "midi process failed");
+  }
+  plugin->stop_processing(plugin);
+  plugin->deactivate(plugin);
+  bool saw_note_on = false, saw_note_expr = false;
+  for (uint16_t tp : out_cap.types) {
+    if (tp == CLAP_EVENT_NOTE_ON) saw_note_on = true;
+    if (tp == CLAP_EVENT_NOTE_EXPRESSION) saw_note_expr = true;
+  }
+  REQUIRE_TRUE(saw_note_on && saw_note_expr,
+               "DI MIDI/MPE emitter must emit CLAP_EVENT_NOTE_ON and CLAP_EVENT_NOTE_EXPRESSION when enabled");
+  // Turn MIDI out back off
+  en_midi.value = 0.0;
+  ext_params->flush(plugin, &in_ev_list, &out_ev_list);
 
   const std::string sample_chart =
       "{\"schema\":\"nova.riff.chart.v1\",\"title\":\"Open Riff Demo\",\"instrument\":\"guitar\","

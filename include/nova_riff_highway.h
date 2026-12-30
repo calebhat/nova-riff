@@ -93,16 +93,16 @@ struct CompPassSummary {
 };
 
 struct HighwayHudState {
-    double current_beat = 32.0;
+    double current_beat = 0.0;
     double live_bpm = 0.0; // > 1.0 dynamically overrides chart.bpm when SHM/DAW sync is active
-    double loop_start_beat = 32.0;
-    double loop_end_beat = 48.0;
-    bool is_playing = true;
+    double loop_start_beat = 0.0;
+    double loop_end_beat = 16.0;
+    bool is_playing = false;
     bool is_looping = true;
-    bool shm_tap_active = true;
+    bool shm_tap_active = false;
     bool pipewire_active = false;
-    bool bitwig_connected = true;
-    std::string audio_source_label = "SHM TAP: Live Guitar";
+    bool bitwig_connected = false;
+    std::string audio_source_label = "WAITING FOR DI";
 
     // Practice & Riff Repeater controls
     bool riff_repeater_on = true;
@@ -116,25 +116,25 @@ struct HighwayHudState {
     bool tuner_focus = false;
     bool show_help_overlay = false;
 
-    // Multi-pass comp state
-    int current_pass = 3;
-    double comp_score_pct = 95.7;
+    // Multi-pass comp state (clean zero-input startup defaults; showcase previews set explicitly)
+    int current_pass = 1;
+    double comp_score_pct = 0.0;
     std::string status_toast;
     double status_toast_until_sec = 0.0;
 
     // Live pitch/tuner/bend telemetry
-    bool pitch_detected = true;
-    int detected_midi = 41; // F2 (guitar) or F1/F2
-    std::string detected_note_name = "F2";
-    double detected_cents = 2.0;
+    bool pitch_detected = false;
+    int detected_midi = 0;
+    std::string detected_note_name = "--";
+    double detected_cents = 0.0;
     double active_bend_cents = 0.0;
     int target_bend_cents = 0;
-    double input_peak_dbfs = -11.4;
-    double mean_pocket_ms = -2.1;
-    double in_pocket_pct = 94.0;
-    double fps_estimate = 144.0;
+    double input_peak_dbfs = -120.0;
+    double mean_pocket_ms = 0.0;
+    double in_pocket_pct = 0.0;
+    double fps_estimate = 0.0;
 
-    double wall_time_sec = 1.0;
+    double wall_time_sec = 0.0;
     std::vector<HitSpark> hit_sparks;
 
     // Smooth zero-jump fretboard camera (continuous floating-point fret window)
@@ -258,7 +258,27 @@ public:
                            const HighwayHudState& state,
                            const OmarchyTheme& theme);
 
-    static std::string midiToNoteName(int midi_note);
+    static constexpr int kDesignWidth = 1440;
+    static constexpr int kDesignHeight = 900;
+
+    struct LetterboxRect {
+        int x = 0;
+        int y = 0;
+        int w = kDesignWidth;
+        int h = kDesignHeight;
+        float scale = 1.0f;
+    };
+
+    static LetterboxRect computeLetterboxRect(int viewport_w, int viewport_h) noexcept;
+    static bool mapWindowToCanonical(float wx,
+                                     float wy,
+                                     int win_w,
+                                     int win_h,
+                                     float& out_cx,
+                                     float& out_cy) noexcept;
+
+    static std::string midiToNoteName(int midi_note, bool prefer_flats = false);
+    static std::string formatPipeWireSourceLabel(std::string_view raw_label);
 
     // Rock-solid hysteresis fretboard camera: stays locked at [1..15] for normal riffs
     // and glides smoothly only when high-fret solos exceed the visible window.
@@ -308,7 +328,7 @@ public:
         static constexpr UiRect kDifficulty{1184.0f, 762.0f, 224.0f, 32.0f};
         static constexpr UiRect kComperFilter{644.0f, 164.0f, 186.0f, 32.0f};
         static constexpr UiRect kComperSort{840.0f, 164.0f, 184.0f, 32.0f};
-        static constexpr UiRect kTunerTuning{760.0f, 164.0f, 264.0f, 32.0f};
+        static constexpr UiRect kTunerTuning{744.0f, 164.0f, 280.0f, 32.0f};
     };
 
     struct PracticeHitboxes {
@@ -381,7 +401,7 @@ public:
         double pending_sec = 0.0;
         double last_pitched_sec = -10.0;
         double smooth_bend_cents = 0.0;
-        double smooth_peak_dbfs = -60.0;
+        double smooth_peak_dbfs = -120.0;
 
         void reset() noexcept {
             ring_count = 0;
@@ -517,6 +537,8 @@ private:
     unsigned int gl_tex_ = 0;
     int gl_tex_w_ = 0;
     int gl_tex_h_ = 0;
+    int gl_u_tex_size_ = -1;
+    int gl_u_use_sharp_ = -1;
     std::vector<uint8_t> frame_rgba_;
 
     // Cached 1440x900 static studio backdrop (saves ~1.9M per-pixel ops every frame!)

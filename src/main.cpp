@@ -86,9 +86,12 @@ SDL_HitTestResult SDLCALL novaRiffHitTest(SDL_Window* win, const SDL_Point* pt, 
     if (top) return SDL_HITTEST_RESIZE_TOP;
     if (bottom) return SDL_HITTEST_RESIZE_BOTTOM;
 
-    // Canonical 1440x900 mapping for draggable top header bar (excluding interactive controls & [X])
-    const float cx = (static_cast<float>(pt->x) / static_cast<float>(ww)) * 1440.0f;
-    const float cy = (static_cast<float>(pt->y) / static_cast<float>(wh)) * 900.0f;
+    // Aspect-preserving canonical 1440x900 inverse mapping for draggable top header bar
+    float cx = 0.0f, cy = 0.0f;
+    if (!HighwayRenderer::mapWindowToCanonical(static_cast<float>(pt->x), static_cast<float>(pt->y),
+                                               ww, wh, cx, cy)) {
+        return SDL_HITTEST_NORMAL;
+    }
     if (cy <= 66.0f &&
         !isCloseButtonCanonical(cx, cy) &&
         !HighwayRenderer::HeaderHitboxes::kInstrumentSelect.contains(cx, cy) &&
@@ -970,7 +973,8 @@ int main(int argc, char** argv) {
         t_prev = t_now;
         dt = std::clamp(dt, 0.0001, 0.1);
         hud.wall_time_sec = std::chrono::duration<double>(t_now - t_boot).count();
-        hud.fps_estimate = 0.92 * hud.fps_estimate + 0.08 * (1.0 / dt);
+        const double inst_fps = 1.0 / dt;
+        hud.fps_estimate = (hud.fps_estimate <= 0.5) ? inst_fps : (0.92 * hud.fps_estimate + 0.08 * inst_fps);
 
         // Hot-reload Omarchy desktop theme every ~1.5s if mtime changed
         if (hud.wall_time_sec - last_theme_probe_sec > 1.5) {
@@ -1057,19 +1061,25 @@ int main(int argc, char** argv) {
                 int ww = 1280, wh = 760;
                 SDL_GetWindowSize(win, &ww, &wh);
                 if (ww > 0 && wh > 0) {
-                    hud.mouse_x = (ev.motion.x / static_cast<float>(ww)) * 1440.0f;
-                    hud.mouse_y = (ev.motion.y / static_cast<float>(wh)) * 900.0f;
+                    float cx = -1000.0f, cy = -1000.0f;
+                    const bool in_canvas = HighwayRenderer::mapWindowToCanonical(ev.motion.x, ev.motion.y, ww, wh, cx, cy);
+                    hud.mouse_x = cx;
+                    hud.mouse_y = cy;
                     if (hud.open_select != HighwayHudState::SelectId::None) {
-                        const auto opts = HighwayRenderer::selectOptions(hud.open_select, chart, hud);
-                        int hov_idx = -1;
-                        for (size_t i = 0; i < opts.size(); ++i) {
-                            if (HighwayRenderer::selectOptionRect(hud.open_select, opts.size(), i)
-                                    .contains(hud.mouse_x, hud.mouse_y)) {
-                                hov_idx = static_cast<int>(i);
-                                break;
+                        if (!in_canvas) {
+                            hud.hovered_select_option = -1;
+                        } else {
+                            const auto opts = HighwayRenderer::selectOptions(hud.open_select, chart, hud);
+                            int hov_idx = -1;
+                            for (size_t i = 0; i < opts.size(); ++i) {
+                                if (HighwayRenderer::selectOptionRect(hud.open_select, opts.size(), i)
+                                        .contains(hud.mouse_x, hud.mouse_y)) {
+                                    hov_idx = static_cast<int>(i);
+                                    break;
+                                }
                             }
+                            hud.hovered_select_option = hov_idx;
                         }
-                        hud.hovered_select_option = hov_idx;
                     }
                     ui_dirty = true;
                 }
@@ -1082,8 +1092,12 @@ int main(int argc, char** argv) {
                 int ww = 1280, wh = 760;
                 SDL_GetWindowSize(win, &ww, &wh);
                 if (ww > 0 && wh > 0) {
-                    const float cx = (ev.button.x / static_cast<float>(ww)) * 1440.0f;
-                    const float cy = (ev.button.y / static_cast<float>(wh)) * 900.0f;
+                    float cx = -1000.0f, cy = -1000.0f;
+                    if (!HighwayRenderer::mapWindowToCanonical(ev.button.x, ev.button.y, ww, wh, cx, cy)) {
+                        hud.open_select = HighwayHudState::SelectId::None;
+                        hud.hovered_select_option = -1;
+                        continue;
+                    }
                     hud.mouse_x = cx;
                     hud.mouse_y = cy;
 
@@ -1433,7 +1447,7 @@ int main(int argc, char** argv) {
         if (hsync.stop_triggered) {
             stopAllLocalPlayback();
         }
-        double raw_peak_dbfs = -60.0;
+        double raw_peak_dbfs = -120.0;
         if (shm_fresh) {
             hud.shm_tap_active = snap.isTapActive();
             hud.bitwig_connected = true;
